@@ -15,7 +15,7 @@ async fn survives_cuts_and_a_small_copy() {
     let img = dir.join("home.img");
     Home::create(&img, SIZE).unwrap();
     let homes = Arc::new(vec![Home::open(&img, false, [1; 16]).unwrap()]);
-    let (a, b) = (link::endpoint(iroh::SecretKey::generate(), false, 0).await.unwrap(), link::endpoint(iroh::SecretKey::generate(), false, 0).await.unwrap());
+    let (a, b) = (link::endpoint(iroh::SecretKey::generate(), false, 0, None).await.unwrap(), link::endpoint(iroh::SecretKey::generate(), false, 0, None).await.unwrap());
     let to = a.addr();
     let h = homes.clone();
     tokio::spawn(async move {

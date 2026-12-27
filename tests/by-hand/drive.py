@@ -6,6 +6,10 @@ def png(ppm,out):
     b=open(ppm,'rb').read(); h,d=b.split(b'\n',1); _,w,hh,_=h.split(); w,hh=int(w),int(hh)
     raw=b''.join(b'\0'+d[y*w*3:(y+1)*w*3] for y in range(hh)); c=lambda t,x:struct.pack('>I',len(x))+t+x+struct.pack('>I',zlib.crc32(t+x))
     open(out,'wb').write(b'\x89PNG\r\n\x1a\n'+c(b'IHDR',struct.pack('>IIBBBBB',w,hh,8,2,0,0,0))+c(b'IDAT',zlib.compress(raw,6))+c(b'IEND',b'')); return w,hh
+def load(was=[0,0]):
+    """How busy this PC was since the last call, in percent. Above 90, times mean little: the machine runs at low priority."""
+    import ctypes; t=[ctypes.c_ulonglong() for _ in range(3)]; ctypes.windll.kernel32.GetSystemTimes(*map(ctypes.byref,t))
+    idle,every=t[0].value,t[1].value+t[2].value; r=100-100*(idle-was[0])/max(every-was[1],1); was[:]=[idle,every]; return f'{r:.0f}%'
 class Prog:
     def __init__(s,who,data,*a,port=None):
         env=dict(os.environ); 

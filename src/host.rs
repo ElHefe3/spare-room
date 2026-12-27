@@ -39,10 +39,20 @@ pub fn engine_dir() -> std::path::PathBuf {
     let exe = std::env::current_exe().unwrap_or_default();
     exe.ancestors().skip(1).map(|d| d.join("engine")).find(|d| d.join("bin").exists()).unwrap_or_else(|| exe.with_file_name("engine"))
 }
-/// Writes a settings file so that a crash leaves the old one or the new one, never half of one.
+/// Writes a settings file so that a crash or a power cut leaves the old one or the new one, never half of one.
 pub fn save(path: &std::path::Path, v: &impl serde::Serialize) {
     let t = path.with_extension("new");
-    if let Err(e) = serde_json::to_vec_pretty(v).map_err(std::io::Error::other).and_then(|b| std::fs::write(&t, b)).and_then(|_| std::fs::rename(&t, path)) { eprintln!("saving {}: {e}", path.display()); }
+    let go = || -> std::io::Result<()> {
+        use std::io::Write;
+        let b = serde_json::to_vec_pretty(v).map_err(std::io::Error::other)?;
+        if std::fs::read(path).is_ok_and(|old| old == b) { return Ok(()); }
+        let mut f = std::fs::File::create(&t)?;
+        f.write_all(&b)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&t, path)
+    };
+    if let Err(e) = go() { eprintln!("saving {}: {e}", path.display()); }
 }
 
 /// Reads how much of the graphics card one program uses, from Windows' own counters.
@@ -103,4 +113,30 @@ pub fn complain(e: &anyhow::Error) {
     eprintln!("{e:#}");
     if std::env::args().any(|a| a == "--quiet") { return; }
     unsafe { windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(std::ptr::null_mut(), w(&format!("Spare Room could not start.\n\n{e:#}")).as_ptr(), w("Spare Room").as_ptr(), 0x10); }
+}
+
+/// Windows normally wakes a waiting program only every 15.6 ms, too coarse for sending data evenly.
+/// Asked for only while a machine is on, because it costs a little power.
+pub fn fine_timers(on: bool) {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    static ON: AtomicBool = AtomicBool::new(false);
+    #[link(name = "winmm")]
+    unsafe extern "system" { fn timeBeginPeriod(ms: u32) -> u32; fn timeEndPeriod(ms: u32) -> u32; }
+    if ON.swap(on, Relaxed) == on { return; }
+    unsafe {
+        if on {
+            timeBeginPeriod(1);
+            // Windows 11 ignores the request of a program without a visible window unless told not to
+            use windows_sys::Win32::System::Threading::*;
+            let s = PROCESS_POWER_THROTTLING_STATE { Version: 1, ControlMask: 4 /* IGNORE_TIMER_RESOLUTION */, StateMask: 0 };
+            SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &s as *const _ as _, size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32);
+        } else { timeEndPeriod(1); }
+    }
+}
+/// This PC's address in its own network, for setting up the router.
+pub fn lan_address() -> Option<std::net::Ipv4Addr> {
+    // no packet is sent: this only asks Windows which way it would go
+    let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.connect("192.0.2.1:9").ok()?;
+    match s.local_addr().ok()?.ip() { std::net::IpAddr::V4(a) => Some(a), _ => None }
 }

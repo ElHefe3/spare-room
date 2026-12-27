@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use spare_room::{grant::*, host, link::{self, Ask, Boot, Invite, Live, Meter, Tell, kind}, machine::Machine, scene, ui};
-use std::{collections::VecDeque, path::PathBuf, sync::{Arc, Mutex, atomic::Ordering::Relaxed}, time::{Duration, Instant}};
+use std::{collections::VecDeque, path::PathBuf, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering::Relaxed}}, time::{Duration, Instant}};
 use tokio::sync::Notify;
 
 #[derive(Serialize, Deserialize, Default, Clone)]
@@ -11,22 +11,31 @@ use tokio::sync::Notify;
 struct Saved { name: String, rules: Rules, peer: Option<Peer>, internet: bool, totals: Totals }
 #[derive(Serialize, Deserialize, Clone)]
 struct Peer { invite: Invite, name: String, confirmed: bool, check: String }
+impl Peer { fn same(&self, p: &Self) -> bool { self.invite.to.id == p.invite.to.id && self.invite.secret == p.invite.secret } }
 #[derive(Serialize, Deserialize, Default, Clone, Copy)]
 #[serde(default)]
 struct Totals { hours: f64, core_hours: f64, up_gb: f64, down_gb: f64, credits: f64 }
 
 #[derive(Default)]
 struct Run {
-    state: State, why: String, machine: Option<Arc<Machine>>, boot: Boot, asked: bool, since: Option<Instant>, deadline: Option<Instant>, lost: Option<Instant>,
+    state: State, why: String, machine: Option<Arc<Machine>>, boot: Boot, asked: bool, /** for whom, and over which connection */ peer: Option<Peer>, live: Live, /** it was to end at once */ now_off: bool, since: Option<Instant>, deadline: Option<Instant>, lost: Option<Instant>,
+    /// the borrower asked for a pause; and since when the machine is paused for the borrower's sake
+    hold: bool, idle: Option<Instant>,
+    /// while it shuts down: how many blocks have come home, and when the last one did; and when it began
+    home: u64, moved: Option<Instant>, ending: Option<Instant>,
+    /// its minute was over: what was written until then may still go home, and after that comes one last minute.
+    /// `forced`: a rule of the lender ended it, so that takes minutes at most
+    marks: Option<Vec<u64>>, last: Option<Instant>, forced: bool,
     now: Now, all_cpu: f64, history: VecDeque<[f64; 4]>, last_error: String,
 }
-struct App { saved: Mutex<Saved>, run: Mutex<Run>, file: PathBuf, dir: PathBuf, live: Live, up: Arc<Meter>, down: Arc<Meter>, me: [u8; 32], relink: Notify, link: Mutex<String>, pc: Pc, /** blocks a start needed, still to be told to the borrower */ needed: Mutex<Option<spare_room::disk::Ranges>> }
+struct App { saved: Mutex<Saved>, run: Mutex<Run>, file: PathBuf, dir: PathBuf, /** the connection to the borrower. Each pairing gets a new one, so that nothing of an old borrower can reach the next */ live: Mutex<Live>, up: Arc<Meter>, down: Arc<Meter>, me: [u8; 32], relink: Notify, link: Mutex<String>, pc: Pc, /** blocks a start needed, still to be told to the borrower */ needed: Mutex<Option<spare_room::disk::Ranges>>, /** this program is being closed */ leaving: AtomicBool }
 type A = Arc<App>;
 
 impl App {
     fn save(&self) { host::save(&self.file, &*self.saved.lock().unwrap()); }
     /// Why the machine may not run right now, if so. The bool: pause it (true) or shut it down.
     fn refusal(&self) -> Option<(String, bool)> {
+        if self.leaving.load(Relaxed) { return Some(("The lender is closing Spare Room".into(), false)); }
         let r = &self.saved.lock().unwrap().rules;
         if !r.open { return Some(("The lender has switched sharing off".into(), false)); }
         if r.credits.on && r.credits.left <= 0.0 { return Some(("The credits are used up".into(), false)); }
@@ -40,28 +49,45 @@ impl App {
         let run = self.run.lock().unwrap();
         let why = if !run.why.is_empty() { run.why.clone() } else if let Some((w, _)) = &no { w.clone() } else { run.last_error.clone() };
         let per_hour = r.prices.ram_gb_hour * r.ram_mb as f64 / 1024.0 + r.prices.core_hour * run.now.cpu / 100.0 * self.pc.cores as f64;
-        Shared { state: run.state, why, can_start: no.is_none() && run.state == State::Off, cores: r.cores, cpu_percent: r.cpu_percent, ram_mb: r.ram_mb, storage_gb: r.storage_gb, keep_copy: r.keep_copy, net_mbps: r.net_mbps, gpu: r.gpu, gpu_percent: r.gpu_percent,
+        Shared { state: run.state, why, can_start: no.is_none() && run.state == State::Off, cores: r.cores, cpu_percent: r.cpu_percent, ram_mb: r.ram_mb, storage_gb: r.storage_gb, keep_copy: r.keep_copy, held: run.hold && run.machine.is_some(), hold_minutes: r.hold_minutes, net_mbps: r.net_mbps, gpu: r.gpu, gpu_percent: r.gpu_percent,
             credits: r.credits.on.then_some(r.credits.left), per_hour, now: run.now }
     }
+    /// Changes who this PC is lent to. Nothing of the one before stays: no machine, copy or connection.
+    fn pair(&self, peer: Option<Peer>) {
+        { let mut s = self.saved.lock().unwrap(); s.peer = peer; *self.live.lock().unwrap() = Live::default(); }
+        *self.needed.lock().unwrap() = None;
+        self.stop(true, "The lender ended the pairing");
+        self.run.lock().unwrap().last_error.clear();
+        self.forget_copy();
+    }
     fn forget_copy(&self) { let _ = std::fs::remove_dir_all(self.dir.join("copy")); }
-    fn start(&self, boot: Boot) -> Result<()> {
+    /// `again`: the system inside asked for a restart. That goes on only if nobody stopped the machine meanwhile.
+    fn start(&self, boot: Boot, peer: Peer, live: Live, again: bool) -> Result<()> {
+        let mut run = self.run.lock().unwrap();
         if let Some((why, _)) = self.refusal() { bail!(why); }
         let r = self.saved.lock().unwrap().rules.clone();
-        let mut run = self.run.lock().unwrap();
-        if run.machine.is_some() || run.state != State::Off { bail!("The machine is still on"); }
+        if again { if !run.asked || run.machine.is_some() || run.state != State::Stopping { bail!("It was stopped"); } }
+        else if run.machine.is_some() || run.state != State::Off { bail!("The machine is still on"); }
+        if !self.paired(&peer) { bail!("The pairing has ended"); }
         let free = host::free_ram_mb();
         let need = r.ram_mb + spare_room::machine::extra_mb(r.gpu);
         let spare = if cfg!(debug_assertions) { std::env::var("SPARE_ROOM_FREE_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(1024) } else { 1024 };
         if free < need + spare { bail!("The lender's PC has only {free} MB of memory free right now; the machine needs {need} MB and 1 GB must stay free"); }
-        let m = Machine::start(&r, &boot, &host::engine_dir(), self.dir.join("machine"), &self.dir.join("copy"), self.live.clone(), self.up.clone(), self.down.clone())?;
-        *run = Run { state: State::Running, machine: Some(Arc::new(m)), boot, asked: true, since: Some(Instant::now()), history: std::mem::take(&mut run.history), ..Default::default() };
+        let m = Machine::start(&r, &boot, &host::engine_dir(), self.dir.join("machine"), &self.dir.join("copy"), live.clone(), self.up.clone(), self.down.clone())?;
+        *run = Run { state: State::Running, machine: Some(Arc::new(m)), boot, asked: true, peer: Some(peer), live, since: Some(Instant::now()), hold: again && run.hold, history: std::mem::take(&mut run.history), ..Default::default() };
         Ok(())
     }
+    /// The borrower wants the machine frozen, or wants to go on. The rules still decide whether it runs.
+    /// (`asked` is still true while it restarts by itself: then the wish counts for what comes next.)
+    fn hold(&self, on: bool) { let mut run = self.run.lock().unwrap(); if run.asked && run.state != State::Off { run.hold = on; } }
+    /// Whether this is still the borrower this PC is paired with.
+    fn paired(&self, p: &Peer) -> bool { self.saved.lock().unwrap().peer.as_ref().is_some_and(|q| q.same(p)) }
     fn stop(&self, now: bool, why: &str) {
         let mut run = self.run.lock().unwrap();
-        run.asked = false;
+        (run.asked, run.hold) = (false, false);
+        run.now_off |= now;
         let Some(m) = run.machine.clone() else { return };
-        if now { m.kill(); } else if run.state != State::Stopping { if run.state == State::Paused { m.resume(); } m.power_button(); run.deadline = Some(Instant::now() + Duration::from_secs(60)); }
+        if now { m.kill(); } else if run.state != State::Stopping { if run.state == State::Paused { m.resume(); } m.power_button(); let t = Instant::now(); (run.deadline, run.home, run.moved, run.ending) = (Some(t + Duration::from_secs(60)), 0, Some(t), Some(t)); }
         run.state = State::Stopping;
         run.why = why.into();
     }
@@ -106,7 +132,7 @@ async fn keeper(app: A) {
                     // steer towards the limit: the busier the card, the longer the machine rests each second
                     let most = s.rules.gpu_percent as f64;
                     duty = if m.gpu && most < 100.0 && now.gpu > 0.5 { (duty * (most / now.gpu).clamp(0.5, 1.25)).clamp(0.05, 1.0) } else { (duty + 0.1).min(1.0) };
-                    if duty < 0.97 && run.state == State::Running { rest = Some((m.clone(), 1.0 - duty)); }
+                    if duty < 0.97 && run.state == State::Running && !m.resting.swap(true, Relaxed) { rest = Some((m.clone(), 1.0 - duty)); }
                     if s.rules.credits.on { s.rules.credits.left = (s.rules.credits.left - c).max(0.0); }
                     s.totals.credits += c;
                     s.totals.hours += dt / 3600.0;
@@ -114,30 +140,52 @@ async fn keeper(app: A) {
                     s.totals.up_gb += (up - last.1) as f64 / 1e9;
                     s.totals.down_gb += (down - last.2) as f64 / 1e9;
                 }
-                let linked = app.live.now().is_some();
+                let linked = run.live.now().is_some();
                 if linked { run.lost = None; } else if run.lost.is_none() { run.lost = Some(Instant::now()); }
                 let lost = run.lost.map_or(0, |l| l.elapsed().as_secs());
                 if let Some(code) = m.exited() {
-                    if m.restart.load(Relaxed) && run.asked && no.is_none() { over = Some((m.clone(), Some(run.boot.clone()))); }
+                    if m.restart.load(Relaxed) && run.asked && no.is_none() { over = Some((m.clone(), run.peer.clone().map(|p| (run.boot.clone(), p, run.live.clone())))); }
                     else if run.state != State::Stopping && code != 0 { run.last_error = format!("The machine stopped by itself: {}", m.log().lines().filter(|l| !l.contains("warning")).last().unwrap_or("no reason given")); }
                     if over.is_none() { over = Some((m.clone(), None)); }
                     (run.machine, run.state, run.why, run.since, run.deadline) = (None, State::Stopping, "Sending the last changes".into(), None, None);
                     last.0 = 0;
                 } else if run.state == State::Stopping {
-                    if run.deadline.is_some_and(|d| Instant::now() > d) { m.kill(); }
+                    // It gets a minute. But the system inside waits until its last changes are home, and on a slow
+                    // line that takes longer: as long as they are moving, it gets more. A system that just goes on does not.
+                    let home: u64 = m.disks.iter().map(|d| d.home.load(Relaxed)).sum();
+                    if home != run.home { (run.home, run.moved) = (home, Some(Instant::now())); }
+                    if run.deadline.is_some_and(|d| Instant::now() > d) {
+                        let first = run.marks.is_none();
+                        let marks = run.marks.get_or_insert_with(|| m.disks.iter().map(|d| d.mark()).collect());
+                        let waits = m.disks.iter().zip(marks.iter()).any(|(d, k)| d.unsafe_before(*k));
+                        let most = Duration::from_secs(if run.forced { 300 } else { 1800 });
+                        let stuck = run.moved.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) || run.ending.is_none_or(|t| t.elapsed() > most);
+                        if !waits && !first { run.last.get_or_insert_with(Instant::now); }
+                        if if waits { stuck } else { first || run.last.is_some_and(|t| t.elapsed() > Duration::from_secs(60)) } { m.kill(); }
+                    }
                 } else if let Some((why, false)) = &no {
-                    let why = why.clone(); drop(run); app.stop(false, &why); run = app.run.lock().unwrap();
-                } else if lost > 30 * 60 {
-                    drop(run); app.stop(true, "The connection was gone for half an hour"); run = app.run.lock().unwrap();
+                    let why = why.clone(); drop(run); app.stop(false, &why); run = app.run.lock().unwrap(); run.forced = true;
                 } else {
-                    let why = no.as_ref().map(|n| n.0.clone()).or((lost > 20).then(|| "Waiting for the connection".into()));
+                    // paused for the borrower: only so long, for it takes the lender's memory all the while
+                    if run.hold || lost > 20 { run.idle.get_or_insert_with(Instant::now); } else { run.idle = None; }
+                    let most = app.saved.lock().unwrap().rules.hold_minutes;
+                    if run.idle.is_some_and(|t| t.elapsed() > Duration::from_secs(most as u64 * 60)) {
+                        let why = format!("It was paused for {}, the longest the lender allows", span(most));
+                        // without a connection it cannot shut down in an orderly way: its last writes would wait for ever
+                        drop(run); app.stop(lost > 20, &why); run = app.run.lock().unwrap();
+                        run.forced = true;
+                        run.last_error = why; // still to be read when the borrower comes back
+                    }
+                    let why = no.as_ref().map(|n| n.0.clone()).or(run.hold.then(|| "Paused by the borrower".into())).or((lost > 20).then(|| "Waiting for the connection".into()));
                     match (why, run.state) {
+                        (Some(w), State::Paused) => run.why = w,
                         (Some(w), State::Running) => { m.pause(); (run.state, run.why) = (State::Paused, w); }
                         (None, State::Paused) => { m.resume(); (run.state, run.why) = (State::Running, String::new()); }
                         _ => {}
                     }
                 }
             } else { last.0 = 0; }
+            host::fine_timers(run.machine.is_some());
             (last.1, last.2) = (up, down);
             run.now = now;
             run.history.push_back([all, now.cpu, now.up_mbps, now.down_mbps]);
@@ -146,26 +194,45 @@ async fn keeper(app: A) {
         if let Some((m, part)) = rest {
             let app = app.clone();
             tokio::spawn(async move {
-                // several short rests look smoother than one long one
-                for _ in 0..5 {
-                    m.pause();
-                    tokio::time::sleep(Duration::from_secs_f64(part * 0.19)).await;
-                    if app.run.lock().unwrap().state != State::Paused { m.resume(); } else { return; }
-                    tokio::time::sleep(Duration::from_secs_f64((1.0 - part) * 0.19)).await;
+                // Several short rests look smoother than one long one. But a pause first sends home what the
+                // machine has written, which can take a round trip: that time counts as rest too, and then
+                // one rest has to do for the whole second.
+                let (mut times, mut turn) = (5, 0);
+                while turn < times {
+                    turn += 1;
+                    let (t, share) = (Instant::now(), 0.95 / times as f64);
+                    m.pause_done().await;
+                    let took = t.elapsed().as_secs_f64();
+                    if turn == 1 && took > 0.04 { times = 1; }
+                    tokio::time::sleep(Duration::from_secs_f64((part * 0.95 / times as f64 - took).max(0.0))).await;
+                    // in one step with the look at the state, or a pause in between would be undone
+                    { let run = app.run.lock().unwrap(); if run.state == State::Paused { break; } m.resume(); }
+                    if turn < times { tokio::time::sleep(Duration::from_secs_f64((1.0 - part) * share)).await; }
                 }
+                m.resting.store(false, Relaxed);
             });
         }
         if let Some((m, again)) = over {
             let app = app.clone();
             tokio::spawn(async move {
-                let ok = m.finish(Duration::from_secs(20)).await;
-                *app.needed.lock().unwrap() = m.disks[0].needed(true);
+                let peer = app.run.lock().unwrap().peer.clone();
+                let ours = |a: &App| peer.as_ref().is_some_and(|p| a.paired(p));
+                // "Stop now" counts here as well; and for a former borrower nothing is sent any more
+                let most = || { let now = app.run.lock().unwrap().now_off; Duration::from_secs(if !ours(&app) { 0 } else if now { 20 } else { 1800 }) };
+                let ok = m.finish(Duration::from_secs(20), most).await;
+                // development builds only: a restart is over so quickly that a test cannot do anything during it
+                if cfg!(debug_assertions) && let Some(ms) = std::env::var("SPARE_ROOM_RESTART").ok().and_then(|v| v.parse().ok()) { tokio::time::sleep(Duration::from_millis(ms)).await; }
+                { let mut n = app.needed.lock().unwrap(); if ours(&app) { *n = m.disks[0].needed(true); } }
                 let app2 = app.clone();
                 let _ = tokio::task::spawn_blocking(move || {
                     drop(m);
-                    { let mut run = app2.run.lock().unwrap(); (run.state, run.why) = (State::Off, String::new()); if !ok { run.last_error = "The last changes did not reach the borrower in time, as after a power cut".into(); } }
                     // the system inside asked for a restart: the same run goes on, so its own copy is the previous one
-                    if let Some(mut b) = again.filter(|_| ok) { b.previous = Some(b.session.clone()); if let Err(e) = app2.start(b) { app2.run.lock().unwrap().last_error = format!("{e:#}"); } }
+                    let e = match again.filter(|_| ok) { Some((mut b, p, l)) => { b.previous = Some(b.session.clone()); match app2.start(b, p, l, true) { Ok(()) => return, Err(e) => Some(e) } } None => None };
+                    let mut run = app2.run.lock().unwrap();
+                    (run.state, run.why) = (State::Off, String::new());
+                    if !app2.saved.lock().unwrap().rules.keep_copy { app2.forget_copy(); } // switched off meanwhile
+                    if let Some(e) = e && run.asked { run.last_error = format!("{e:#}"); }
+                    if !ok && peer.as_ref().is_some_and(|p| app2.paired(p)) { let e = "The last changes did not reach the borrower in time, as after a power cut"; run.last_error = if run.last_error.is_empty() { e.into() } else { format!("{}. {e}", run.last_error) }; }
                 }).await;
             });
         }
@@ -174,51 +241,82 @@ async fn keeper(app: A) {
     }
 }
 
+/// Sends a message, or gives the connection up: a borrower that no longer reads must not hold up the rest.
+async fn say(s: &mut iroh::endpoint::SendStream, t: &Tell) -> Result<()> { tokio::time::timeout(Duration::from_secs(10), link::send(s, t)).await.context("the other side does not listen")? }
+
+/// The borrower introduces itself, or has moved. False: this PC is paired with someone else by now.
+fn welcome(app: &A, peer: &Peer, name: String, to: iroh::EndpointAddr) -> bool {
+    let to = link::tidy(to);
+    let mut s = app.saved.lock().unwrap();
+    let Some(p) = s.peer.as_mut().filter(|p| p.same(peer)) else { return false };
+    (p.name, p.confirmed) = (name.chars().take(60).collect(), true);
+    // its address may have changed since the invite; its key may not
+    // (without a relay it may just not have found one yet: then the old address is the better one)
+    let better = to.relay_urls().next().is_some() || p.invite.to.relay_urls().next().is_none();
+    if to.id == p.invite.to.id && !to.is_empty() && better { p.invite.to = to; }
+    drop(s);
+    app.save();
+    true
+}
+
 /// Keeps one connection to the borrower open, for as long as there is one to connect to.
 async fn linker(app: A, key: iroh::SecretKey) {
     let mut ep: Option<(bool, iroh::Endpoint)> = None;
+    let mut misses = 0;
     loop {
-        let (peer, internet, name) = { let s = app.saved.lock().unwrap(); (s.peer.clone(), s.internet, s.name.clone()) };
+        let begun = Instant::now();
+        let (peer, internet, name, live) = { let s = app.saved.lock().unwrap(); (s.peer.clone(), s.internet, s.name.clone(), app.live.lock().unwrap().clone()) };
         let Some(peer) = peer else { *app.link.lock().unwrap() = "Not paired".into(); app.relink.notified().await; continue };
         let one = async {
-            if ep.as_ref().is_none_or(|e| e.0 != internet) { if let Some((_, e)) = ep.take() { e.close().await; } ep = Some((internet, link::endpoint(key.clone(), internet, 0).await?)); }
+            if ep.as_ref().is_none_or(|e| e.0 != internet) { if let Some((_, e)) = ep.take() { e.close().await; } ep = Some((internet, link::endpoint(key.clone(), internet, 0, None).await?)); }
             let ep = &ep.as_ref().unwrap().1;
             *app.link.lock().unwrap() = "Connecting".into();
             let c = tokio::time::timeout(Duration::from_secs(20), ep.connect(peer.invite.to.clone(), link::ALPN)).await.context("no answer")?.map_err(|e| anyhow::anyhow!("{e}"))?;
-            let (mut s, mut r) = link::open(&c, kind::CONTROL).await?;
-            link::send(&mut s, &Tell::Hello { secret: (!peer.confirmed).then(|| peer.invite.secret.clone()), name }).await?;
+            c.set_max_concurrent_bi_streams(8u32.into()); // the borrower only opens screens
+            let (mut s, mut r) = tokio::time::timeout(Duration::from_secs(10), link::open(&c, kind::CONTROL, 3)).await.context("no answer")??;
+            say(&mut s, &Tell::Hello { secret: (!peer.confirmed).then(|| peer.invite.secret.clone()), name }).await?;
             match tokio::time::timeout(Duration::from_secs(10), link::recv::<Ask>(&mut r)).await.context("no answer")?? {
-                Ask::Welcome { name } => {
-                    let mut s = app.saved.lock().unwrap();
-                    if let Some(p) = &mut s.peer { (p.name, p.confirmed) = (name.chars().take(60).collect(), true); }
-                    drop(s); app.save();
+                Ask::Welcome { name, to } => if !welcome(&app, &peer, name, to) { c.close(0u32.into(), b"bye"); bail!("the pairing was changed"); },
+                Ask::No { why } => {
+                    // a borrower who removed this room will not come back for the machine
+                    if peer.confirmed && app.paired(&peer) { app.stop(true, "The borrower has ended the pairing"); }
+                    bail!("The other side said no: {why}")
                 }
-                Ask::No { why } => bail!("The other side said no: {why}"),
                 _ => bail!("unexpected answer"),
             }
             *app.link.lock().unwrap() = "Connected".into();
-            app.live.set(Some(c.clone()));
+            misses = 0;
+            live.set(Some(c.clone()));
             let mut tick = tokio::time::interval(Duration::from_secs(1));
             let (atx, mut arx) = tokio::sync::mpsc::channel(8);
             tokio::spawn(async move { while let Ok(a) = link::recv::<Ask>(&mut r).await { if atx.send(a).await.is_err() { break; } } });
             loop { tokio::select! {
                 _ = tick.tick() => {
-                    link::send(&mut s, &Tell::Status(app.shared())).await?;
+                    say(&mut s, &Tell::Status(app.shared())).await?;
+                    if let Some((direct, ms, relay)) = link::path(&c) { *app.link.lock().unwrap() = if direct { format!("Connected directly, {ms} ms") } else { format!("Connected through the relay {relay}, {ms} ms") }; }
                     let m = app.run.lock().unwrap().machine.clone();
                     let late = app.needed.lock().unwrap().take();
-                    if let Some(blocks) = late.or_else(|| m.and_then(|m| m.disks[0].needed(false))) { link::send(&mut s, &Tell::Needed { blocks }).await?; }
+                    if let Some(blocks) = late.or_else(|| m.and_then(|m| m.disks[0].needed(false))) { say(&mut s, &Tell::Needed { blocks }).await?; }
                 }
-                _ = app.relink.notified() => { c.close(0u32.into(), b"bye"); return Ok(()); }
                 a = arx.recv() => match a.context("disconnected")? {
-                    Ask::Start(boot) => { let a = app.clone(); let r = tokio::task::spawn_blocking(move || a.start(boot)).await?; if let Err(e) = r { app.run.lock().unwrap().last_error = format!("{e:#}"); } }
+                    _ if !app.paired(&peer) => { c.close(0u32.into(), b"bye"); return Ok(()); }
+                    Ask::Welcome { name, to } => { welcome(&app, &peer, name, to); }
+                    Ask::Start(boot) => {
+                        let (a, session, p, l) = (app.clone(), boot.session.clone(), peer.clone(), live.clone());
+                        let why = tokio::task::spawn_blocking(move || a.start(boot, p, l, false)).await?.err().map(|e| format!("{e:#}"));
+                        if let Some(w) = &why { app.run.lock().unwrap().last_error = w.clone(); }
+                        say(&mut s, &Tell::Status(app.shared())).await?;
+                        say(&mut s, &Tell::Started { session, why }).await?;
+                    }
                     Ask::Stop { now } => app.stop(now, "Stopped by the borrower"),
+                    Ask::Hold { on } => app.hold(on),
                     _ => {}
                 },
                 s = c.accept_bi() => {
                     let (send, mut recv) = s?;
                     let app = app.clone();
                     tokio::spawn(async move {
-                        let mut k = [0]; recv.read_exact(&mut k).await?;
+                        let mut k = [0]; tokio::time::timeout(Duration::from_secs(10), recv.read_exact(&mut k)).await??;
                         // the only thing the borrower may open on this PC is the machine's own screen
                         if k[0] == kind::SCREEN { let m = app.run.lock().unwrap().machine.clone(); if let Some(m) = m { m.screen(send, recv, app.up.clone(), app.down.clone())?; } }
                         anyhow::Ok(())
@@ -226,11 +324,17 @@ async fn linker(app: A, key: iroh::SecretKey) {
                 }
             } }
         };
-        let r: Result<()> = one.await;
-        app.live.set(None);
+        // a change of the pairing or the settings ends the connection, whatever it is waiting for
+        let (r, new): (Result<()>, bool) = tokio::select! { r = one => (r, false), _ = app.relink.notified() => (Ok(()), true) };
+        if let Some(c) = live.now() { c.close(0u32.into(), b"bye"); }
+        live.set(None);
+        if new { misses = 0; continue; }
         let hint = if !internet && peer.invite.to.relay_urls().next().is_some() { ". This invite was made for the internet: switch on \"Connect over the internet\" below" } else { "" };
         if let Err(e) = r { *app.link.lock().unwrap() = format!("Not connected: {e:#}{hint}"); }
-        let _ = tokio::time::timeout(Duration::from_secs(5), app.relink.notified()).await;
+        // try again at once after a good connection, and then ever less often
+        let wait = if begun.elapsed() > Duration::from_secs(30) && misses == 0 { 0 } else { [1, 2, 5][misses.min(2)] };
+        misses += 1;
+        let _ = tokio::time::timeout(Duration::from_secs(wait), app.relink.notified()).await;
     }
 }
 
@@ -253,14 +357,14 @@ fn act(app: &A, d: Do) -> Result<()> {
         Do::Pair { code } => {
             let invite = Invite::read(&code)?;
             let check = link::check_number(&app.me, invite.to.id.as_bytes(), &invite.secret);
-            app.stop(true, "");
-            app.forget_copy();
-            app.saved.lock().unwrap().peer = Some(Peer { name: invite.from.chars().take(60).collect(), invite, confirmed: false, check });
-            app.relink.notify_waiters(); app.relink.notify_one();
+            // first the pairing and then the machine: a start that comes in between must find one or the other
+            let peer = Some(Peer { name: invite.from.chars().take(60).collect(), invite, confirmed: false, check });
+            app.pair(peer);
+            app.relink.notify_one();
         }
-        Do::Forget => { app.stop(true, "The lender ended the pairing"); app.forget_copy(); app.saved.lock().unwrap().peer = None; app.relink.notify_waiters(); app.relink.notify_one(); }
+        Do::Forget => { app.pair(None); app.relink.notify_one(); }
         Do::Stop { now } => app.stop(now, "Stopped by the lender"),
-        Do::Settings { name, internet } => { { let mut s = app.saved.lock().unwrap(); s.name = name.chars().take(60).collect(); s.internet = internet; } app.relink.notify_waiters(); app.relink.notify_one(); }
+        Do::Settings { name, internet } => { { let mut s = app.saved.lock().unwrap(); s.name = name.chars().take(60).collect(); s.internet = internet; } app.relink.notify_one(); }
     }
     app.save();
     Ok(())
@@ -270,25 +374,32 @@ fn main() { if let Err(e) = start() { host::complain(&e); std::process::exit(1);
 fn start() -> Result<()> {
     if std::env::args().any(|a| a == "--uninstall") { spare_room::machine::uninstall(); let _ = std::fs::remove_dir_all(host::data_dir("lend")?); return Ok(()); }
     let dir = host::data_dir("lend")?;
-    let Some(only) = host::Only::one(&dir) else { return Ok(()) };
+    // held until the very end: a second program must not start on the same files while this one still sends changes
+    let Some(only) = host::Only::one(&dir).map(std::rc::Rc::new) else { return Ok(()) };
     let file = dir.join("settings.json");
     let mut saved: Saved = match std::fs::read(&file) { Ok(b) => serde_json::from_slice(&b).context("settings.json is damaged")?, Err(_) => Saved { name: "A spare room".into(), ..Default::default() } };
     saved.rules.fit(host::pc());
     let key = link::key(&dir.join("key"))?;
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
-    let app = Arc::new(App { saved: Mutex::new(saved), run: Default::default(), file, dir, live: Default::default(), up: Default::default(), down: Default::default(), me: *key.public().as_bytes(), relink: Notify::new(), link: Default::default(), pc: host::pc(), needed: Default::default() });
+    let app = Arc::new(App { saved: Mutex::new(saved), run: Default::default(), file, dir, live: Default::default(), up: Default::default(), down: Default::default(), me: *key.public().as_bytes(), relink: Notify::new(), link: Default::default(), pc: host::pc(), needed: Default::default(), leaving: false.into() });
+    if !app.saved.lock().unwrap().rules.keep_copy { app.forget_copy(); }
     rt.spawn(keeper(app.clone()));
     rt.spawn(linker(app.clone(), key));
     let (a, b, c, h) = (app.clone(), app.clone(), app.clone(), rt.handle().clone());
-    ui::live("Spare Room", [1180.0, 860.0], only, true,
+    ui::live("Spare Room", [1180.0, 860.0], only.clone(), true,
         move || match a.run.lock().unwrap().state { State::Off => (State::Off, "Spare Room: not in use"), State::Paused => (State::Paused, "Spare Room: paused"), s => (s, "Spare Room: IN USE by the borrower") },
         move || b.stop(true, "Stopped by the lender"),
         move |_| Dashboard { app: c.clone(), rt: h.clone(), code: String::new(), error: String::new(), edited: None, forget: false, free: host::free_ram_mb() })?;
+    app.leaving.store(true, Relaxed);
     app.stop(true, "");
     // the last changes get a moment to reach the borrower
     let t = Instant::now();
     while app.run.lock().unwrap().state != State::Off && t.elapsed() < Duration::from_secs(25) { std::thread::sleep(Duration::from_millis(100)); }
     app.save();
+    // opened again while the last changes were being sent? Then this is what they were waiting for
+    let again = only.asked();
+    drop(only);
+    if again { std::process::Command::new(std::env::current_exe()?).args(std::env::args().skip(1)).spawn()?; }
     Ok(())
 }
 
@@ -367,6 +478,7 @@ impl Dashboard {
                 } else if ui.button("End this pairing").clicked() { self.forget = true; }
             } else {
                 ui.label("Paste the invite you were sent. Nobody can use this PC until you do.");
+                ui.horizontal(|ui| { ui::dim(ui, "If they use a relay of their own, they may ask for this PC's ID first."); if ui.small_button("Copy it").clicked() { ui.ctx().copy_text(iroh::PublicKey::from_bytes(&self.app.me).map(|k| k.to_string()).unwrap_or_default()); } });
                 ui.add(egui::TextEdit::multiline(&mut self.code).desired_rows(3).desired_width(f32::INFINITY).font(egui::TextStyle::Monospace).hint_text("SPAREROOM-..."));
                 if ui::main_button(ui, "Pair").clicked() { match act(&self.app, Do::Pair { code: self.code.clone() }) { Ok(()) => { self.code.clear(); self.error.clear(); } Err(e) => self.error = format!("{e:#}") } }
             }
@@ -403,6 +515,12 @@ impl Dashboard {
             if on { ui::meter(ui, n.storage_mb as f64 / 1024.0 / r.storage_gb as f64); }
             ui.checkbox(&mut r.keep_copy, "Keep the encrypted copy between starts");
             ui::dim(ui, if r.keep_copy { "Starts are much faster, and it goes on taking this space. Only the borrower has the key, so it cannot be read while the machine is off. Switch this off to delete it." } else { "An encrypted working copy. It is deleted when the machine stops." });
+            ui.add_space(6.0);
+            ui::row(ui, "A paused machine may stay for", span(r.hold_minutes));
+            const STEPS: [u32; 9] = [30, 60, 120, 240, 480, 720, 1440, 2880, 4320];
+            let mut i = STEPS.iter().rposition(|m| *m <= r.hold_minutes).unwrap_or(0);
+            if ui.add(egui::Slider::new(&mut i, 0..=STEPS.len() - 1).show_value(false)).changed() { r.hold_minutes = STEPS[i]; }
+            ui::dim(ui, format!("The borrower can pause instead of shutting down, and come back in seconds. It then keeps its {} of memory on this PC, but uses no processor. You can always stop it.", gb(r.ram_mb)));
             ui.add_space(6.0);
             ui::row(ui, "Network speed", if r.net_mbps == 0 { "No limit".into() } else { format!("{} Mbps", r.net_mbps) });
             ui.add(egui::Slider::new(&mut r.net_mbps, 0..=200).step_by(5.0).show_value(false));

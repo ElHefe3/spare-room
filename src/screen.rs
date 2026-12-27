@@ -3,21 +3,23 @@
 use crate::link::{self, Live, kind};
 use anyhow::{Context as _, Result, bail, ensure};
 use egui::{Color32, ColorImage, Context, Event, Key, Modifiers, PointerButton, Pos2, Sense, TextureHandle, Ui, vec2};
-use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering::Relaxed}};
+use std::sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering::Relaxed}};
 use tokio::{io::{AsyncRead, AsyncReadExt, AsyncWriteExt}, sync::mpsc};
 
 #[derive(Default)]
-struct Picture { w: usize, h: usize, px: Vec<Color32>, fresh: bool, note: String }
-pub struct Screen { pic: Arc<Mutex<Picture>>, keys: mpsc::UnboundedSender<Vec<u8>>, closed: Arc<AtomicBool>, tex: Option<TextureHandle>, mods: Modifiers, mask: u8, last: (u16, u16, u8) }
+struct Picture { w: usize, h: usize, px: Vec<Color32>, fresh: bool, note: String, count: u64 }
+pub struct Screen { pic: Arc<Mutex<Picture>>, keys: mpsc::UnboundedSender<(u64, Vec<u8>)>, /** counts the connections that have shown a picture; and the one that our input is meant for */ turn: Arc<AtomicU64>, mine: u64, closed: Arc<AtomicBool>, tex: Option<TextureHandle>, mods: Modifiers, mask: u8, last: (u16, u16, u8) }
 
 impl Screen {
     pub fn open(rt: &tokio::runtime::Handle, live: Live, ctx: Context) -> Self {
-        let (keys, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (keys, mut rx) = mpsc::unbounded_channel::<(u64, Vec<u8>)>();
+        let turn = Arc::new(AtomicU64::new(0));
+        let turn2 = turn.clone();
         let (pic, closed) = (Arc::new(Mutex::new(Picture { note: "Connecting".into(), ..Default::default() })), Arc::new(AtomicBool::new(false)));
         let (p, c) = (pic.clone(), closed.clone());
         rt.spawn(async move {
             while !c.load(Relaxed) {
-                let e = async { let (s, r) = link::open(&live.get().await, kind::SCREEN).await?; watch(r, s, &mut rx, &p, &ctx, &c).await }.await;
+                let e = async { let (s, r) = link::open(&live.get().await, kind::SCREEN, 2).await?; watch(r, s, &mut rx, &turn2, &p, &ctx, &c).await }.await;
                 if c.load(Relaxed) { return; }
                 if let Err(e) = e { eprintln!("screen: {e:#}"); }
                 p.lock().unwrap().note = "No picture: the machine is off or restarting".into();
@@ -26,14 +28,17 @@ impl Screen {
                 while rx.try_recv().is_ok() {}
             }
         });
-        Self { pic, keys, closed, tex: None, mods: Modifiers::NONE, mask: 0, last: (0, 0, 0) }
+        Self { pic, keys, turn, mine: 0, closed, tex: None, mods: Modifiers::NONE, mask: 0, last: (0, 0, 0) }
     }
-    fn key(&self, down: bool, sym: u32) { let _ = self.keys.send([&[4, down as u8, 0, 0][..], &sym.to_be_bytes()].concat()); }
+    fn key(&self, down: bool, sym: u32) { self.send([&[4, down as u8, 0, 0][..], &sym.to_be_bytes()].concat()); }
+    fn send(&self, b: Vec<u8>) { let _ = self.keys.send((self.mine, b)); }
     fn tap(&self, held: &[u32], sym: u32) { for k in held { self.key(true, *k); } self.key(true, sym); self.key(false, sym); for k in held.iter().rev() { self.key(false, *k); } }
     pub fn ctrl_alt_del(&self) { self.tap(&[CTRL, ALT], 0xffff); }
     pub fn save(&self, path: &str) { let p = self.pic.lock().unwrap(); if p.w > 0 { crate::ui::save_ppm(path, &ColorImage::new([p.w, p.h], p.px.clone())); } }
     /// Types plain text on the machine's keyboard; `~` is Enter.
-    pub fn type_text(&self, t: &str) { for c in t.chars() { if c == '~' { self.tap(&[], 0xff0d) } else if (0x21..0x7f).any(|b| shifted(b) == c as u32 && b != c as u32) { self.tap(&[SHIFT], c as u32) } else { self.tap(&[], c as u32) } } }
+    pub fn type_text(&mut self, t: &str) { self.mine = self.turn.load(Relaxed); for c in t.chars() { if c == '~' { self.tap(&[], 0xff0d) } else if (0x21..0x7f).any(|b| shifted(b) == c as u32 && b != c as u32) { self.tap(&[SHIFT], c as u32) } else { self.tap(&[], c as u32) } } }
+    /// how many pictures have arrived
+    pub fn count(&self) -> u64 { self.pic.lock().unwrap().count }
     /// (width, height)
     pub fn size(&self) -> (usize, usize) { let p = self.pic.lock().unwrap(); (p.w, p.h) }
 
@@ -47,6 +52,9 @@ impl Screen {
             }
             (p.w, p.h, p.note.clone())
         };
+        // A new connection: what is held down now was pressed at the old picture, and the machine knows nothing of it.
+        let turn = self.turn.load(Relaxed);
+        if turn != self.mine { (self.mine, self.mods, self.mask, self.last) = (turn, Modifiers::NONE, 0, (u16::MAX, u16::MAX, 0)); }
         let (area, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         ui.painter().rect_filled(area, 0.0, Color32::BLACK);
         let (Some(t), true) = (&self.tex, w > 0 && h > 0) else { ui.painter().text(area.center(), egui::Align2::CENTER_CENTER, note, egui::FontId::proportional(16.0), Color32::GRAY); return };
@@ -77,16 +85,16 @@ impl Screen {
                 }
                 Event::MouseWheel { delta, .. } if resp.hovered() && delta.y != 0.0 => if let Some(p) = hover {
                     let (b, (x, y)) = (if delta.y > 0.0 { 8 } else { 16 }, point(p));
-                    for m in [self.mask | b, self.mask] { let _ = self.keys.send(pointer(m, x, y)); }
+                    for m in [self.mask | b, self.mask] { self.send(pointer(m, x, y)); }
                 },
                 _ => {}
             }
         }
         if let Some(p) = hover && (r.contains(p) || self.mask != 0) { self.point(point(p)); }
     }
-    fn point(&mut self, (x, y): (u16, u16)) { if self.last != (x, y, self.mask) { self.last = (x, y, self.mask); let _ = self.keys.send(pointer(self.mask, x, y)); } }
+    fn point(&mut self, (x, y): (u16, u16)) { if self.last != (x, y, self.mask) { self.last = (x, y, self.mask); self.send(pointer(self.mask, x, y)); } }
 }
-impl Drop for Screen { fn drop(&mut self) { self.closed.store(true, Relaxed); let _ = self.keys.send(vec![]); } }
+impl Drop for Screen { fn drop(&mut self) { self.closed.store(true, Relaxed); self.send(vec![]); } }
 fn pointer(mask: u8, x: u16, y: u16) -> Vec<u8> { [&[5, mask][..], &x.to_be_bytes(), &y.to_be_bytes()].concat() }
 
 const SHIFT: u32 = 0xffe1;
@@ -116,36 +124,40 @@ fn shifted(s: u32) -> u32 {
     match from.find(c) { Some(i) => to.as_bytes()[i] as u32, None => c.to_ascii_uppercase() as u32 }
 }
 
-async fn watch(mut r: impl AsyncRead + Unpin, mut s: iroh::endpoint::SendStream, keys: &mut mpsc::UnboundedReceiver<Vec<u8>>, pic: &Mutex<Picture>, ctx: &Context, closed: &AtomicBool) -> Result<()> {
+async fn watch(r: impl AsyncRead + Unpin, mut s: iroh::endpoint::SendStream, keys: &mut mpsc::UnboundedReceiver<(u64, Vec<u8>)>, turn: &AtomicU64, pic: &Mutex<Picture>, ctx: &Context, closed: &AtomicBool) -> Result<()> {
+    let mut r = Counted { r, n: 0 };
     let mut hello = [0; 12];
     r.read_exact(&mut hello).await?;
     ensure!(&hello[..4] == b"RFB ", "not a screen");
-    AsyncWriteExt::write_all(&mut s, b"RFB 003.008\n").await?;
+    say(&mut s, b"RFB 003.008\n").await?;
     let n = r.read_u8().await? as usize;
     let mut kinds = vec![0; n];
     r.read_exact(&mut kinds).await?;
     ensure!(kinds.contains(&1), "the screen refused");
-    AsyncWriteExt::write_all(&mut s, &[1]).await?;
+    say(&mut s, &[1]).await?;
     ensure!(r.read_u32().await? == 0, "the screen refused");
-    AsyncWriteExt::write_all(&mut s, &[1]).await?;
+    say(&mut s, &[1]).await?;
     let (w, h) = (r.read_u16().await? as usize, r.read_u16().await? as usize);
     let mut rest = [0; 16];
     r.read_exact(&mut rest).await?;
     let n = r.read_u32().await?;
     skip(&mut r, n as usize).await?;
     resize(pic, w, h)?;
-    pic.lock().unwrap().note.clear();
     let mut hi = vec![0, 0, 0, 0, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 0, 8, 16, 0, 0, 0, 2, 0, 0, 3];
     for e in [16i32, 0, -223] { hi.extend(e.to_be_bytes()); } // compressed tiles, plain, change of size
-    hi.extend(ask(false, w, h));
-    AsyncWriteExt::write_all(&mut s, &hi).await?;
+    hi.extend(ask(false, w, h)); // the only picture asked for from here: the lender's program asks for the changes
+    say(&mut s, &hi).await?;
+    // What is typed at an old picture must not reach whatever is in front now: only what was meant for this
+    // connection counts, and that begins with its first picture.
+    let mine = AtomicU64::new(0);
     let (tx, mut out) = mpsc::unbounded_channel::<Vec<u8>>();
     let write = async {
         loop {
-            let b = tokio::select! { b = out.recv() => b, b = keys.recv() => b };
-            let Some(b) = b else { return Ok(()) };
+            let b = tokio::select! { b = out.recv() => b.map(|b| (0, b)), b = keys.recv() => b };
+            let Some((to, b)) = b else { return Ok(()) };
             if closed.load(Relaxed) { return Ok(()); }
-            AsyncWriteExt::write_all(&mut s, &b).await?;
+            if b.first() != Some(&REPORT) && (to == 0 || to != mine.load(Relaxed)) { continue; }
+            if b.first() == Some(&REPORT) { AsyncWriteExt::write_all(&mut s, &[&[0, 0][..], &b[1..]].concat()).await?; } else if !b.is_empty() { say(&mut s, &b).await?; }
         }
     };
     let read = async {
@@ -154,11 +166,13 @@ async fn watch(mut r: impl AsyncRead + Unpin, mut s: iroh::endpoint::SendStream,
             match r.read_u8().await? {
                 0 => {
                     r.read_u8().await?;
-                    let mut whole = false;
+                    let mut drawn = false;
                     for _ in 0..r.read_u16().await? {
                         let (x, y, w, h) = (r.read_u16().await? as usize, r.read_u16().await? as usize, r.read_u16().await? as usize, r.read_u16().await? as usize);
-                        match r.read_i32().await? {
-                            -223 => { resize(pic, w, h)?; whole = true; }
+                        let kind = r.read_i32().await?;
+                        drawn |= kind != -223 && w * h > 0;
+                        match kind {
+                            -223 => resize(pic, w, h)?,
                             0 => { check(pic, x, y, w, h)?; let mut b = vec![0; w * h * 4]; r.read_exact(&mut b).await?; put(pic, x, y, w, h, &b.chunks_exact(4).map(|c| Color32::from_rgb(c[0], c[1], c[2])).collect::<Vec<_>>())?; }
                             16 => {
                                 check(pic, x, y, w, h)?;
@@ -173,8 +187,8 @@ async fn watch(mut r: impl AsyncRead + Unpin, mut s: iroh::endpoint::SendStream,
                         }
                     }
                     ctx.request_repaint();
-                    let (w, h) = { let p = pic.lock().unwrap(); (p.w, p.h) };
-                    let _ = tx.send(ask(!whole, w, h));
+                    { let mut p = pic.lock().unwrap(); p.count += 1; if drawn && mine.load(Relaxed) == 0 { mine.store(turn.fetch_add(1, Relaxed) + 1, Relaxed); p.note.clear(); } }
+                    let _ = tx.send([&[REPORT][..], &r.n.to_be_bytes()].concat());
                 }
                 1 => { skip(&mut r, 3).await?; let n = r.read_u16().await? as usize; skip(&mut r, n * 6).await?; }
                 2 => {}
@@ -184,6 +198,20 @@ async fn watch(mut r: impl AsyncRead + Unpin, mut s: iroh::endpoint::SendStream,
         }
     };
     tokio::select! { e = write => e, e = read => e }
+}
+/// Marks a message to the lender's program itself, about how much has been read; no RFB message starts so.
+const REPORT: u8 = 0xff;
+/// One message with its length in front, so that the lender's program can put its own between ours.
+async fn say(s: &mut iroh::endpoint::SendStream, b: &[u8]) -> Result<()> { AsyncWriteExt::write_all(s, &[&(b.len() as u16).to_be_bytes()[..], b].concat()).await?; Ok(()) }
+/// Counts what is read.
+struct Counted<R> { r: R, n: u32 }
+impl<R: AsyncRead + Unpin> AsyncRead for Counted<R> {
+    fn poll_read(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, b: &mut tokio::io::ReadBuf<'_>) -> std::task::Poll<std::io::Result<()>> {
+        let before = b.filled().len();
+        let p = std::pin::Pin::new(&mut self.r).poll_read(cx, b);
+        self.n = self.n.wrapping_add((b.filled().len() - before) as u32);
+        p
+    }
 }
 fn ask(changes: bool, w: usize, h: usize) -> Vec<u8> { [&[3, changes as u8, 0, 0, 0, 0][..], &(w as u16).to_be_bytes(), &(h as u16).to_be_bytes()].concat() }
 async fn skip(r: &mut (impl AsyncRead + Unpin), n: usize) -> Result<()> { ensure!(n <= 1 << 20, "message too large"); let mut b = vec![0; n]; r.read_exact(&mut b).await?; Ok(()) }

@@ -1,15 +1,15 @@
 //! The borrower's program: holds the machine's disk, gives it internet, and opens it.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 use anyhow::{Context, Result, bail, ensure};
-use iroh::endpoint::Connection;
+use iroh::{Watcher, endpoint::Connection};
 use serde::{Deserialize, Serialize};
 use spare_room::{disk::{self, Home, Ranges, random}, gateway::{self, Inward, read_frame}, grant::{Shared, State}, host, screen::Screen, ui, link::{self, Ask, Boot, Invite, Live, Tell, kind}};
-use std::{collections::{BTreeMap, HashMap}, path::{Path, PathBuf}, process::Command, sync::{Arc, Mutex}, time::{Duration, Instant}};
+use std::{collections::{BTreeMap, HashMap}, path::{Path, PathBuf}, process::Command, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering::Relaxed}}, time::{Duration, Instant}};
 use tokio::sync::mpsc;
 
 #[derive(Serialize, Deserialize, Default)]
 #[serde(default)]
-struct Saved { name: String, internet: bool, rooms: BTreeMap<String, Room> }
+struct Saved { name: String, internet: bool, /** the borrower's own relay; empty: iroh's public ones */ relay: String, rooms: BTreeMap<String, Room> }
 #[derive(Serialize, Deserialize, Clone, Default)]
 #[serde(default)]
 struct Room { name: String, ssh_port: u16, disk: Option<String>, iso: Option<String>, user: Option<String>, check: String,
@@ -17,8 +17,8 @@ struct Room { name: String, ssh_port: u16, disk: Option<String>, iso: Option<Str
     copy_key: String, session: String }
 
 #[derive(Default)]
-struct Now { session: String, live: Live, status: Option<Shared>, ask: Option<mpsc::Sender<Ask>>, homes: Option<Arc<Vec<Home>>>, inward: Option<mpsc::Sender<Inward>>, busy: String }
-struct App { saved: Mutex<Saved>, now: Mutex<HashMap<String, Now>>, invites: Mutex<Vec<(String, Instant)>>, ep: Mutex<Option<iroh::Endpoint>>, renet: tokio::sync::Notify, net: Mutex<String>, dir: PathBuf, me: [u8; 32] }
+struct Now { session: String, live: Live, status: Option<Shared>, ask: Option<mpsc::Sender<Ask>>, homes: Option<Arc<Vec<Home>>>, /** the run that was asked for, until the lender has answered */ starting: Option<String>, inward: Option<mpsc::Sender<Inward>>, busy: String }
+struct App { saved: Mutex<Saved>, now: Mutex<HashMap<String, Now>>, invites: Mutex<Vec<(String, Instant)>>, ep: Mutex<Option<iroh::Endpoint>>, renet: tokio::sync::Notify, net: Mutex<String>, /** whether the port that a router may pass on is really ours */ port: AtomicBool, dir: PathBuf, me: [u8; 32] }
 type A = Arc<App>;
 
 impl App {
@@ -36,7 +36,15 @@ impl App {
         let mut s = self.saved.lock().unwrap();
         if let Some(r) = s.rooms.get_mut(id) && r.session != session { r.session = session.into(); drop(s); self.save(); }
     }
+    /// Remembers which blocks a start needed. A short run knows little: it only adds to an older list.
+    fn learn(&self, id: &str, new: Ranges) {
+        let file = self.ahead_file(id);
+        let old: Ranges = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        host::save(&file, &disk::merge(old, new));
+    }
     fn ahead_file(&self, id: &str) -> PathBuf { self.dir.join(format!("{}.ahead", &id[..12])) }
+    /// A name for a new disk. The disk of an earlier room with the same lender may still be here.
+    fn free_file(&self, id: &str) -> PathBuf { (1..).map(|n| self.dir.join(if n == 1 { format!("{}.img", &id[..12]) } else { format!("{}-{n}.img", &id[..12]) })).find(|p| !p.exists()).unwrap() }
     /// A new disk: nothing about an older one may be used with it.
     fn new_disk(&self, id: &str, path: PathBuf, iso: Option<String>, user: Option<String>) {
         let _ = std::fs::remove_file(self.ahead_file(id));
@@ -69,20 +77,30 @@ async fn guest(app: A, c: Connection) -> Result<()> {
         if !ok { link::send(&mut s, &Ask::No { why: "this invite was used already or is older than 15 minutes".into() }).await?; let _ = s.finish(); tokio::time::sleep(Duration::from_secs(1)).await; bail!("unknown PC refused"); }
         let mut sv = app.saved.lock().unwrap();
         let port = (2201..).find(|p| sv.rooms.values().all(|r| r.ssh_port != *p)).unwrap();
-        sv.rooms.insert(key.clone(), Room { name: name.chars().take(60).collect(), ssh_port: port, check: link::check_number(&app.me, id.as_bytes(), &secret.unwrap_or_default()), ..Default::default() });
+        sv.rooms.insert(key.clone(), Room { name: name.chars().take(60).collect(), ssh_port: port, check: link::check_number(&app.me, id.as_bytes(), &secret.as_deref().unwrap_or_default()), ..Default::default() });
         drop(sv);
         app.save();
         tokio::spawn(ssh_door(app.clone(), key.clone()));
     }
+    let _ = s.set_priority(3);
+    if known && let Some(secret) = &secret {
+        // paired anew: this invite is used up as well, and both sides show the number that belongs to it
+        app.invites.lock().unwrap().retain(|(x, _)| x != secret);
+        if let Some(r) = app.saved.lock().unwrap().rooms.get_mut(&key) { r.check = link::check_number(&app.me, id.as_bytes(), secret); }
+        app.save();
+    }
     let me = app.saved.lock().unwrap().name.clone();
-    link::send(&mut s, &Ask::Welcome { name: me }).await?;
+    let to = app.ep.lock().unwrap().as_ref().map(|e| e.addr()).context("the network is being changed")?;
+    link::send(&mut s, &Ask::Welcome { name: me, to }).await?;
     let (tx, mut rx) = mpsc::channel(8);
-    { let mut n = app.now.lock().unwrap(); let n = n.entry(key.clone()).or_default(); n.live.set(Some(c.clone())); n.ask = Some(tx); }
+    { let mut n = app.now.lock().unwrap(); let n = n.entry(key.clone()).or_default(); n.live.set(Some(c.clone())); (n.ask, n.status, n.starting) = (Some(tx), None, None); }
     let a = app.clone(); let k2 = key.clone(); let c2 = c.clone();
     let streams = tokio::spawn(async move {
         while let Ok((s, mut r)) = c2.accept_bi().await {
-            let (app, key) = (a.clone(), k2.clone());
+            let (app, key, c) = (a.clone(), k2.clone(), c2.clone());
             tokio::spawn(async move {
+              // (a task that outlives its connection would keep the network port taken)
+              tokio::select! { _ = c.closed() => Ok(()), r = async {
                 let mut k = [0];
                 r.read_exact(&mut k).await?;
                 match k[0] {
@@ -90,12 +108,19 @@ async fn guest(app: A, c: Connection) -> Result<()> {
                     kind::NET => cable(app, key, s, r).await,
                     _ => Ok(()),
                 }.inspect_err(|e| eprintln!("{e:#}"))
+              } => r }
             });
         }
     });
     let a = app.clone(); let k2 = key.clone();
     let mut reader = tokio::spawn(async move { while let Ok(t) = link::recv::<Tell>(&mut r).await {
-        let st = match t { Tell::Status(st) => st, Tell::Needed { blocks } => { host::save(&a.ahead_file(&k2), &blocks); continue } _ => continue }; 
+        let st = match t { Tell::Status(st) => st, Tell::Needed { blocks } => { a.learn(&k2, blocks); continue }
+            Tell::Started { session, why } => {
+                if let Some(w) = why { eprintln!("not started: {w}"); }
+                if let Some(n) = a.now.lock().unwrap().get_mut(&k2) && n.starting.as_ref() == Some(&session) { n.starting = None; }
+                continue
+            }
+            _ => continue }; 
         // this program was restarted while the machine kept running: give it its disk back
         let lost = st.state != State::Off && a.now.lock().unwrap().get(&k2).is_some_and(|n| n.homes.is_none());
         let session = a.room(&k2).map(|r| r.session).unwrap_or_default();
@@ -110,12 +135,13 @@ async fn guest(app: A, c: Connection) -> Result<()> {
     streams.abort();
     let mut n = app.now.lock().unwrap();
     // a newer connection from the same PC may have taken over already
-    if let Some(n) = n.get_mut(&key) && n.live.now().is_some_and(|x| x.stable_id() == c.stable_id()) { n.live.set(None); (n.status, n.ask) = (None, None); }
+    if let Some(n) = n.get_mut(&key) && n.live.now().is_some_and(|x| x.stable_id() == c.stable_id()) { n.live.set(None); (n.status, n.ask, n.starting) = (None, None, None); }
     Ok(())
 }
 
 /// The machine's network cable ends here.
 async fn cable(app: A, key: String, mut s: iroh::endpoint::SendStream, mut r: iroh::endpoint::RecvStream) -> Result<()> {
+    let _ = s.set_priority(1);
     let (itx, irx) = mpsc::channel(16);
     let (ftx, frx) = mpsc::channel(256);
     let (btx, mut brx) = mpsc::channel::<Vec<u8>>(256);
@@ -126,6 +152,8 @@ async fn cable(app: A, key: String, mut s: iroh::endpoint::SendStream, mut r: ir
         pages.insert("/user-data".into(), format!("#cloud-config\nusers:\n  - name: {u}\n    groups: [wheel]\n    shell: /bin/bash\n    sudo: ['ALL=(ALL) NOPASSWD:ALL']\n    lock_passwd: true\n    ssh_authorized_keys: ['{}']\nssh_pwauth: false\nbootcmd:\n  - [systemctl, mask, --now, systemd-time-wait-sync.service]\n", app.ssh_key()?));
         pages.insert("/meta-data".into(), format!("instance-id: spare-room-{}\nlocal-hostname: {}\n", &key[..8], if host.is_empty() { "spare-room" } else { &host }));
         pages.insert("/vendor-data".into(), String::new());
+        // empty, but it must be there: without it the system asks eleven times, a second apart, before it goes on
+        pages.insert("/network-config".into(), String::new());
     }
     app.now.lock().unwrap().entry(key.clone()).or_default().inward = Some(itx);
     let mut gate = tokio::spawn(gateway::run(frx, btx, irx, Arc::new(pages)));
@@ -139,26 +167,36 @@ async fn cable(app: A, key: String, mut s: iroh::endpoint::SendStream, mut r: ir
 /// 127.0.0.1:port on this PC leads to the machine's SSH.
 async fn ssh_door(app: A, key: String) {
     let Ok(room) = app.room(&key) else { return };
-    let l = match tokio::net::TcpListener::bind(("127.0.0.1", room.ssh_port)).await { Ok(l) => l, Err(e) => { eprintln!("ssh port {}: {e}", room.ssh_port); return } };
-    while let Ok((stream, _)) = l.accept().await {
+    // the door of a removed room closes within two seconds
+    let ours = || app.room(&key).is_ok_and(|r| r.ssh_port == room.ssh_port);
+    let l = loop {
+        match tokio::net::TcpListener::bind(("127.0.0.1", room.ssh_port)).await { Ok(l) => break l, Err(e) => eprintln!("ssh port {}: {e}", room.ssh_port) }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        if !ours() { return; }
+    };
+    while ours() {
+        let Ok(Ok((stream, _))) = tokio::time::timeout(Duration::from_secs(2), l.accept()).await else { continue };
         let i = app.now.lock().unwrap().get(&key).and_then(|n| n.inward.clone());
         if let Some(i) = i { let _ = i.send(Inward { port: 22, stream }).await; }
     }
 }
 
 #[derive(Serialize)]
-struct RoomView { id: String, room: Room, online: bool, status: Option<Shared>, busy: String, disk_gb: f64, used_gb: f64, path: String }
+struct RoomView { id: String, room: Room, online: bool, status: Option<Shared>, starting: bool, busy: String, disk_gb: f64, used_gb: f64, path: String, relayed: bool }
 #[derive(Serialize, Default)]
-struct View { name: String, internet: bool, net: String, rooms: Vec<RoomView> }
+struct View { name: String, internet: bool, relay: String, id: String, net: String, port: bool, rooms: Vec<RoomView> }
 fn view(app: &A) -> View {
     let s = app.saved.lock().unwrap();
     let n = app.now.lock().unwrap();
-    View { name: s.name.clone(), internet: s.internet, net: app.net.lock().unwrap().clone(), rooms: s.rooms.iter().map(|(id, r)| {
+    View { name: s.name.clone(), internet: s.internet, relay: s.relay.clone(), id: iroh::PublicKey::from_bytes(&app.me).map(|k| k.to_string()).unwrap_or_default(), net: app.net.lock().unwrap().clone(), port: app.port.load(Relaxed), rooms: s.rooms.iter().map(|(id, r)| {
         let x = n.get(id);
         let (disk_gb, used_gb) = r.disk.as_ref().map_or((0.0, 0.0), |d| (std::fs::metadata(d).map_or(0, |m| m.len()) as f64 / (1u64 << 30) as f64, on_disk(Path::new(d)) as f64 / (1u64 << 30) as f64));
         let conn = x.and_then(|x| x.live.now());
-        let path = conn.map_or("", |c| if c.paths().iter().any(|p| p.is_selected() && p.is_ip()) { "direct" } else { "relayed" });
-        RoomView { id: id.clone(), room: r.clone(), online: x.is_some_and(|x| x.live.now().is_some()), status: x.and_then(|x| x.status.clone()), busy: x.map(|x| x.busy.clone()).unwrap_or_default(), disk_gb, used_gb, path: path.into() }
+        let path = conn.and_then(|c| link::path(&c));
+        let own = link::relay(&s.relay).ok().flatten().and_then(|u| u.host_str().map(String::from));
+        let relayed = path.as_ref().is_some_and(|p| !p.0 && Some(&p.2) != own.as_ref()); // through a public one
+        let path = path.map_or(String::new(), |(direct, ms, relay)| if direct { format!("direct, {ms} ms") } else { format!("through the relay {relay}, {ms} ms") });
+        RoomView { id: id.clone(), room: r.clone(), online: x.is_some_and(|x| x.live.now().is_some()), status: x.and_then(|x| x.status.clone()), starting: x.is_some_and(|x| x.starting.is_some()), busy: x.map(|x| x.busy.clone()).unwrap_or_default(), disk_gb, used_gb, path, relayed }
     }).collect() }
 }
 /// Space a sparse file really takes.
@@ -173,9 +211,9 @@ fn on_disk(p: &Path) -> u64 {
 #[derive(Deserialize)]
 #[serde(tag = "do", rename_all = "lowercase")]
 enum Do {
-    Invite, Settings { name: String, internet: bool }, Forget { id: String },
+    Invite, Settings { name: String, internet: bool }, Relay { url: String }, Forget { id: String },
     Arch { id: String, gb: u64 }, Empty { id: String, gb: u64, iso: String }, Iso { id: String, iso: String },
-    Start { id: String }, Stop { id: String, now: bool }, Terminal { id: String },
+    Start { id: String }, Stop { id: String, now: bool }, Hold { id: String, on: bool }, Terminal { id: String },
 }
 fn act(app: &A, d: Do) -> Result<String> {
     let ask = |id: &str, a: Ask| -> Result<()> { app.now.lock().unwrap().get(id).and_then(|n| n.ask.clone()).context("That PC is not connected right now")?.try_send(a).context("busy") };
@@ -189,24 +227,39 @@ fn act(app: &A, d: Do) -> Result<String> {
             app.invites.lock().unwrap().push((secret.clone(), Instant::now()));
             let ep = app.ep.lock().unwrap().clone().context("The network is still starting. Try again in a moment")?;
             let to = ep.addr();
-            ensure!(!app.saved.lock().unwrap().internet || to.relay_urls().next().is_some(), "No relay server has answered yet, so an invite would not work over the internet. Try again in a moment");
+            ensure!(!app.saved.lock().unwrap().internet || on_relay(&ep), "No relay server has answered yet, so an invite would not work over the internet. Try again in a moment");
             let from = app.saved.lock().unwrap().name.clone();
             return Ok(Invite { to, secret, from }.code());
         }
         Do::Settings { name, internet } => { let changed; { let mut s = app.saved.lock().unwrap(); s.name = name.chars().take(60).collect(); changed = s.internet != internet; s.internet = internet; } app.save(); if changed { app.renet.notify_one(); } }
-        Do::Forget { id } => { let _ = ask(&id, Ask::Stop { now: true }); app.saved.lock().unwrap().rooms.remove(&id); if let Some(n) = app.now.lock().unwrap().remove(&id) && let Some(c) = n.live.now() { c.close(1u32.into(), b"forgotten"); } app.save(); }
+        Do::Relay { url } => {
+            let url = link::relay(&url)?.map(|u| u.to_string()).unwrap_or_default();
+            let changed; { let mut s = app.saved.lock().unwrap(); changed = s.relay != url; s.relay = url; }
+            app.save();
+            if changed { app.renet.notify_one(); }
+        }
+        Do::Forget { id } => { ensure!(!running(&id), "Switch the machine off first"); app.saved.lock().unwrap().rooms.remove(&id); if let Some(n) = app.now.lock().unwrap().remove(&id) { for h in n.homes.iter().flat_map(|h| h.iter()) { h.close(); } if let Some(c) = n.live.now() { c.close(1u32.into(), b"forgotten"); } } app.save(); }
         Do::Arch { id, gb } => { ensure!((4..=2000).contains(&gb), "Choose between 4 and 2000 GB"); ensure!(app.room(&id)?.disk.is_none(), "This room already has a disk"); tokio::spawn(arch(app.clone(), id, gb)); }
         Do::Empty { id, gb, iso: i } => {
             ensure!((1..=2000).contains(&gb), "Choose between 1 and 2000 GB");
             ensure!(app.room(&id)?.disk.is_none(), "This room already has a disk");
             let i = iso(i)?.context("Choose the installer's .iso file")?;
-            let p = app.dir.join(format!("{}.img", &id[..12]));
+            let p = app.free_file(&id);
             Home::create(&p, gb << 30)?;
             app.new_disk(&id, p, Some(i), None);
         }
         Do::Iso { id, iso: i } => { let i = iso(i)?; if let Some(r) = app.saved.lock().unwrap().rooms.get_mut(&id) { r.iso = i; } app.save(); }
         Do::Start { id } => {
             ensure!(!running(&id), "It is already on");
+            {
+                // The disk now goes to a new run. So it must be certain that no other one has it: the lender has
+                // said that the machine is off, and is not busy with an earlier request to start it.
+                let mut now = app.now.lock().unwrap();
+                let n = now.get_mut(&id).filter(|n| n.status.is_some()).context("That PC is not connected right now")?;
+                ensure!(n.starting.is_none(), "It is being started");
+                // changes of the last run that are still arriving must not land in the new one's disk
+                for h in n.homes.take().iter().flat_map(|h| h.iter()) { h.close(); }
+            }
             // a room from an older version has no key yet
             if let Some(r) = app.saved.lock().unwrap().rooms.get_mut(&id).filter(|r| r.copy_key.is_empty()) { r.copy_key = link::hex(&random::<32>()); }
             app.save();
@@ -215,22 +268,27 @@ fn act(app: &A, d: Do) -> Result<String> {
             let h = app.homes(&id, &session)?;
             let disks = h.iter().map(|h| h.info.clone()).collect();
             let ahead: Ranges = std::fs::read(app.ahead_file(&id)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-            if let Some(n) = app.now.lock().unwrap().get_mut(&id) { (n.homes, n.session) = (Some(Arc::new(h)), session.clone()); }
-            ask(&id, Ask::Start(Boot { disks, session, previous: (!r.session.is_empty()).then_some(r.session), key: r.copy_key, ahead }))?;
+            if let Some(n) = app.now.lock().unwrap().get_mut(&id) { (n.homes, n.session, n.starting) = (Some(Arc::new(h)), session.clone(), Some(session.clone())); }
+            let r = ask(&id, Ask::Start(Boot { disks, session, previous: (!r.session.is_empty()).then_some(r.session), key: r.copy_key, ahead }));
+            if r.is_err() && let Some(n) = app.now.lock().unwrap().get_mut(&id) { n.starting = None; }
+            r?;
         }
         Do::Stop { id, now } => ask(&id, Ask::Stop { now })?,
+        Do::Hold { id, on } => ask(&id, Ask::Hold { on })?,
         Do::Terminal { id } => {
             let r = app.room(&id)?;
+            // (the copy's key is new for each disk; only a trace of it is shown)
             let user = r.user.context("This machine was installed from an .iso: use its screen, or connect with your own user name")?;
             let known = app.dir.join("known_hosts");
-            Command::new("cmd").args(["/c", "start", "Spare Room", "ssh"]).args(ssh_args(&app.dir, &known, r.ssh_port, &id)).arg(format!("{user}@127.0.0.1")).spawn()?;
+            Command::new("cmd").args(["/c", "start", "Spare Room", "ssh"]).args(ssh_args(&app.dir, &known, r.ssh_port, &blake3::hash(r.copy_key.as_bytes()).to_hex()[..16])).arg(format!("{user}@127.0.0.1")).spawn()?;
         }
     }
     Ok(String::new())
 }
-fn ssh_args(dir: &Path, known: &Path, port: u16, id: &str) -> Vec<String> {
+/// `machine`: one name per disk, for each has a host key of its own.
+fn ssh_args(dir: &Path, known: &Path, port: u16, machine: &str) -> Vec<String> {
     vec!["-p".into(), port.to_string(), "-i".into(), dir.join("ssh_key").to_string_lossy().into(), "-o".into(), "IdentitiesOnly=yes".into(), "-o".into(), "StrictHostKeyChecking=accept-new".into(),
-        "-o".into(), format!("HostKeyAlias=spare-room-{}", &id[..12]), "-o".into(), format!("UserKnownHostsFile=\"{}\"", known.display())]
+        "-o".into(), format!("HostKeyAlias=spare-room-{machine}"), "-o".into(), format!("UserKnownHostsFile=\"{}\"", known.display())]
 }
 
 /// Prepares a ready-to-use Arch Linux disk from the official cloud image.
@@ -252,12 +310,16 @@ async fn arch(app: A, id: String, gb: u64) {
         }
         say("Making the disk");
         let img = host::engine_dir().join("tools").join("qemu-img.exe");
-        let p = app.dir.join(format!("{}.img", &id[..12]));
+        let p = app.free_file(&id);
         let o = quiet(&img.to_string_lossy()).args(["convert", "-O", "raw", "-S", "64k"]).arg(&q).arg(&p).output().context("qemu-img")?;
-        ensure!(o.status.success(), "making the disk: {}", String::from_utf8_lossy(&o.stderr));
-        let f = std::fs::File::options().write(true).open(&p)?;
-        disk::sparse(&f);
-        f.set_len(gb << 30)?;
+        let done = || -> Result<()> {
+            ensure!(o.status.success(), "making the disk: {}", String::from_utf8_lossy(&o.stderr));
+            let f = std::fs::File::options().write(true).open(&p)?;
+            disk::sparse(&f);
+            f.set_len(gb << 30)?;
+            Ok(())
+        };
+        if let Err(e) = done() { let _ = std::fs::remove_file(&p); return Err(e); }
         Ok(p)
     };
     match tokio::task::block_in_place(work) {
@@ -266,23 +328,99 @@ async fn arch(app: A, id: String, gb: u64) {
     }
 }
 
+/// Whether a relay is passing on to this PC right now.
+fn on_relay(ep: &iroh::Endpoint) -> bool { ep.home_relay_status().get().iter().any(|r| r.is_connected()) }
+
+/// Keeps this PC on a relay: the borrower's own if it answers, or else the public ones, until it does.
+async fn relays(app: &A, ep: &iroh::Endpoint, key: &iroh::SecretKey, own: Option<&iroh::RelayUrl>) {
+    let say = |s: String| *app.net.lock().unwrap() = s;
+    let public = iroh::RelayMode::Default.relay_map();
+    let name = own.and_then(|u| u.host_str()).unwrap_or("?");
+    let (mut fallen, mut gone, mut look, mut wait) = (false, Instant::now(), Instant::now(), 60);
+    loop {
+        let on = on_relay(ep);
+        if on { gone = Instant::now(); }
+        match own {
+            None => say(if on { "Ready for the internet" } else { "Looking for a relay server" }.into()),
+            Some(own) if !fallen => {
+                if on { say("Ready for the internet, with your own relay".into()); wait = 60; }
+                else if gone.elapsed() > Duration::from_secs(10) {
+                    let why = ep.home_relay_status().get().iter().find_map(|r| r.auth_denied_reason().map(|_| "does not let this PC in")).unwrap_or("does not answer");
+                    say(format!("Your own relay ({name}) {why}. Using iroh's public ones, which are slow"));
+                    for u in public.urls::<Vec<_>>() { if let Some(c) = public.get(&u) { ep.insert_relay(u, c).await; } }
+                    // or it would stay the preferred one: that is chosen by distance only
+                    ep.remove_relay(own).await;
+                    (fallen, look) = (true, Instant::now());
+                }
+            }
+            Some(own) => if look.elapsed() > Duration::from_secs(wait) {
+                if link::relay_answers(key.clone(), own.clone()).await {
+                    // the lenders hear first where to find this PC from now on
+                    let mut to = ep.addr();
+                    to.addrs.retain(|a| !matches!(a, iroh::TransportAddr::Relay(_)));
+                    let to = to.with_relay_url(own.clone());
+                    let me = app.saved.lock().unwrap().name.clone();
+                    let asks: Vec<_> = app.now.lock().unwrap().values().filter_map(|n| n.ask.clone()).collect();
+                    for a in asks { let _ = a.try_send(Ask::Welcome { name: me.clone(), to: to.clone() }); }
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    // A connection does not move to another relay by itself, and made again it would find the old
+                    // one still open. So then everything starts afresh, with the own relay only.
+                    let by_public = app.now.lock().unwrap().values().filter_map(|n| n.live.now()).any(|c| link::path(&c).is_some_and(|(direct, _, by)| !direct && by != name));
+                    if by_public { app.renet.notify_one(); std::future::pending::<()>().await; }
+                    if let Some(iroh::RelayMode::Custom(m)) = Some(iroh::RelayMode::custom([own.clone()])) && let Some(c) = m.get(own) { ep.insert_relay(own.clone(), c).await; }
+                    for u in public.urls::<Vec<_>>() { ep.remove_relay(&u).await; }
+                    (fallen, gone) = (false, Instant::now());
+                }
+                (look, wait) = (Instant::now(), (wait * 2).min(900));
+            },
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// If the router passes our port on to this PC, a lender can reach it directly at the public address.
+/// Whether it does cannot be seen from here, so the address is simply offered as well.
+async fn outside(app: &A, ep: &iroh::Endpoint, port: u16) {
+    if !app.port.load(Relaxed) { return; }
+    let mut offered: Vec<std::net::Ipv4Addr> = vec![];
+    for turn in 1u32.. {
+        // The address may change. What we offered ourselves is no proof, so every five minutes it is taken back
+        // first, and looked at again once it is really gone.
+        if turn.is_multiple_of(100) {
+            for ip in &offered { ep.remove_external_addr(&(*ip, port).into()).await; }
+            for _ in 0..20 { tokio::time::sleep(Duration::from_millis(500)).await; if !ep.addr().ip_addrs().any(|a| offered.iter().any(|ip| *a == (*ip, port).into())) { break; } }
+            offered.clear();
+        }
+        let seen: Vec<_> = ep.addr().ip_addrs().filter_map(|a| match a { std::net::SocketAddr::V4(a) if !gateway::private(*a.ip()) => Some(*a.ip()), _ => None }).collect();
+        for ip in seen { if !offered.contains(&ip) { if offered.len() == 4 { let old = offered.remove(0); ep.remove_external_addr(&(old, port).into()).await; } ep.add_external_addr((ip, port).into()).await; offered.push(ip); } }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+}
+
 /// Listens for lenders, and starts again whenever the internet setting changes.
 async fn network(app: A, key: iroh::SecretKey) {
     loop {
-        let internet = app.saved.lock().unwrap().internet;
+        let (internet, own) = { let s = app.saved.lock().unwrap(); (s.internet, link::relay(&s.relay).ok().flatten()) };
         let say = |s: &str| *app.net.lock().unwrap() = s.into();
         say(if internet { "Looking for a relay server" } else { "" });
         let port = if cfg!(debug_assertions) { std::env::var("SPARE_ROOM_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(PORT) } else { PORT };
-        let ep = match link::endpoint(key.clone(), internet, port).await {
+        // the port may be ours still, from a moment ago
+        let mut first = link::endpoint(key.clone(), internet, port, own.clone()).await;
+        for _ in 0..8 { if first.is_ok() { break; } tokio::time::sleep(Duration::from_millis(500)).await; first = link::endpoint(key.clone(), internet, port, own.clone()).await; }
+        let ep = match first {
             Ok(e) => e,
             // the fixed port is only needed to be found again without the internet setting
-            Err(e) => match link::endpoint(key.clone(), internet, 0).await {
+            Err(e) => match link::endpoint(key.clone(), internet, 0, own.clone()).await {
                 Ok(e2) => { eprintln!("port {port}: {e:#}; using another"); e2 }
                 Err(e) => { say(&format!("The network did not start: {e:#}")); tokio::time::sleep(Duration::from_secs(5)).await; continue }
             },
         };
         *app.ep.lock().unwrap() = Some(ep.clone());
-        let online = async { if internet { ep.online().await; say("Ready for the internet"); } std::future::pending::<()>().await };
+        app.port.store(ep.bound_sockets().iter().any(|a| a.port() == port), Relaxed);
+        let online = async {
+            if !internet { return std::future::pending::<()>().await; }
+            tokio::join!(relays(&app, &ep, &key, own.as_ref()), outside(&app, &ep, port));
+        };
         let accept = async { while let Some(i) = ep.accept().await {
             let a = app.clone();
             tokio::spawn(async move { match i.await { Ok(c) => if let Err(e) = guest(a, c).await { eprintln!("{e:#}"); }, Err(e) => eprintln!("connection: {e}") } });
@@ -301,7 +439,7 @@ fn start() -> Result<()> {
     let saved: Saved = match std::fs::read(dir.join("settings.json")) { Ok(b) => serde_json::from_slice(&b).context("settings.json is damaged")?, Err(_) => Saved { name: "Me".into(), ..Default::default() } };
     let key = link::key(&dir.join("key"))?;
     let me = *key.public().as_bytes();
-    let app = Arc::new(App { saved: Mutex::new(saved), now: Default::default(), invites: Default::default(), ep: Default::default(), renet: Default::default(), net: Default::default(), dir, me });
+    let app = Arc::new(App { saved: Mutex::new(saved), now: Default::default(), invites: Default::default(), ep: Default::default(), renet: Default::default(), net: Default::default(), port: true.into(), dir, me });
     let rt = tokio::runtime::Runtime::new()?;
     {
         let _rt = rt.enter();
@@ -310,13 +448,13 @@ fn start() -> Result<()> {
         tokio::spawn(network(app.clone(), key));
     }
     let (a, c, h) = (app.clone(), app.clone(), rt.handle().clone());
-    ui::live("My rooms", [820.0, 680.0], only, false,
+    ui::live("My rooms", [820.0, 680.0], std::rc::Rc::new(only), false,
         move || if a.now.lock().unwrap().values().any(|n| n.status.as_ref().is_some_and(|s| s.state != State::Off)) { (State::Running, "Spare Room: a machine of yours is on") } else { (State::Off, "Spare Room: your rooms") },
         || {},
-        move |_| Rooms { name: c.saved.lock().unwrap().name.clone(), app: c.clone(), rt: h.clone(), view: View::default(), seen: None, invite: String::new(), copied: false, error: String::new(), gb: 40, iso: String::new(), sure: None, screens: BTreeMap::new(), wanted: None })
+        move |_| { let (name, relay) = { let s = c.saved.lock().unwrap(); (s.name.clone(), s.relay.clone()) }; Rooms { name, relay, app: c.clone(), rt: h.clone(), view: View::default(), seen: None, invite: String::new(), copied: false, error: String::new(), gb: 40, iso: String::new(), sure: None, screens: BTreeMap::new(), wanted: None } })
 }
 
-struct Rooms { app: A, rt: tokio::runtime::Handle, view: View, seen: Option<Instant>, name: String, invite: String, copied: bool, error: String, gb: u64, iso: String, sure: Option<(String, bool)>, screens: BTreeMap<String, Screen>, wanted: Option<String> }
+struct Rooms { app: A, rt: tokio::runtime::Handle, view: View, seen: Option<Instant>, name: String, relay: String, invite: String, copied: bool, error: String, gb: u64, iso: String, sure: Option<(String, bool)>, screens: BTreeMap<String, Screen>, wanted: Option<String> }
 impl Rooms {
     fn act(&mut self, d: Do) -> Option<String> { let r = act(&self.app, d); self.seen = None; match r { Ok(s) => { self.error.clear(); Some(s) } Err(e) => { self.error = format!("{e:#}"); None } } }
     fn screen(&mut self, id: &str, ctx: &egui::Context) {
@@ -325,13 +463,14 @@ impl Rooms {
     }
 }
 impl ui::Page for Rooms {
-    fn tick(&mut self, _: &egui::Context) { if self.seen.is_none_or(|t| t.elapsed() > Duration::from_millis(900)) { self.view = view(&self.app); self.seen = Some(Instant::now()); } }
+    fn tick(&mut self, _: &egui::Context) { if self.seen.is_none_or(|t| t.elapsed() > Duration::from_millis(900)) { self.view = view(&self.app); self.seen = Some(Instant::now()); host::fine_timers(self.view.rooms.iter().any(|r| r.status.as_ref().is_some_and(|s| s.state != State::Off))); } }
     fn command(&mut self, line: &str) -> String {
         let _rt = self.rt.clone(); let _rt = _rt.enter();
         if line == "state" { return serde_json::to_string(&view(&self.app)).unwrap(); }
         if let Some(id) = line.strip_prefix("screen ") { self.wanted = Some(id.into()); return "ok".into(); }
         if let Some(p) = line.strip_prefix("picture ") { return self.screens.values().next().map_or("none".into(), |s| { s.save(p); format!("{:?}", s.size()) }); }
-        if let Some(t) = line.strip_prefix("type ") { if let Some(s) = self.screens.values().next() { s.type_text(t); } return "ok".into(); }
+        if line == "pictures" { return self.screens.values().next().map_or(0, |s| s.count()).to_string(); }
+        if let Some(t) = line.strip_prefix("type ") { if let Some(s) = self.screens.values_mut().next() { s.type_text(t); } return "ok".into(); }
         match serde_json::from_str(line).map_err(anyhow::Error::from).and_then(|d| act(&self.app, d)) { Ok(s) => format!("ok {s}"), Err(e) => format!("error {e:#}") }
     }
     fn ui(&mut self, ui: &mut egui::Ui) {
@@ -360,6 +499,7 @@ impl ui::Page for Rooms {
                     ui.horizontal(|ui| { if ui.button(if self.copied { "Copied" } else { "Copy" }).clicked() { ui.ctx().copy_text(self.invite.clone()); self.copied = true; } if ui.button("Done").clicked() { self.invite.clear(); } });
                 });
             }
+            if self.view.internet { self.faster(ui); }
             if self.view.rooms.is_empty() { ui::card(ui, "No rooms yet", |ui| { ui.label("Invite someone who wants to lend you part of their PC."); }); }
             let rooms = std::mem::take(&mut self.view.rooms);
             for r in &rooms { self.room(ui, r); }
@@ -378,6 +518,26 @@ impl ui::Page for Rooms {
     }
 }
 impl Rooms {
+    /// What makes the connection faster, and can only be done outside this program.
+    fn faster(&mut self, ui: &mut egui::Ui) {
+        let slow = self.view.rooms.iter().any(|r| r.relayed);
+        if slow { ui::warn(ui, "A room is connected through a public relay. Those are very slow, about 50 KB a second. See below how to avoid it."); }
+        egui::CollapsingHeader::new("Make the connection faster").default_open(slow).show(ui, |ui| {
+            ui.label(egui::RichText::new("1. Open a port, so that lenders reach this PC directly").family(ui::bold()));
+            if !self.view.port { ui::warn(ui, &format!("Another program on this PC uses port {PORT} now, so this will not work. Close that program, and start this one again.")); }
+            ui.label(format!("In your router, forward UDP port {PORT} to {}, port {PORT}. Nothing needs to be set here. It works if your line has a public address of its own, and the lender's line can send IPv4.", host::lan_address().map_or("this PC".into(), |a| a.to_string())));
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new("2. Or use a relay of your own, on a small rented server").family(ui::bold()));
+            ui.label("Run iroh-relay there; the guide says how. The lender does not have to set anything.");
+            ui.horizontal(|ui| {
+                let e = ui.add(egui::TextEdit::singleline(&mut self.relay).hint_text("relay.example.org").desired_width(260.0));
+                let go = ui.button("Use this relay").clicked() || (e.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                if go { let url = self.relay.clone(); self.act(Do::Relay { url }); }
+                if !self.view.relay.is_empty() && ui.button("Use the public ones").clicked() { self.relay.clear(); self.act(Do::Relay { url: String::new() }); }
+            });
+            ui.horizontal(|ui| { ui::dim(ui, "To let only your PCs use it, the relay needs their IDs. A new lender finds theirs above the box for the invite."); if ui.small_button("Copy this PC's").clicked() { ui.ctx().copy_text(self.view.id.clone()); } for r in &self.view.rooms { if ui.small_button(format!("Copy {}'s", r.room.name)).clicked() { ui.ctx().copy_text(r.id.clone()); } } });
+        });
+    }
     fn room(&mut self, ui: &mut egui::Ui, r: &RoomView) {
         let id = r.id.clone();
         let st = r.status.as_ref();
@@ -404,6 +564,7 @@ impl Rooms {
                     f(6, "Your disk", if r.disk_gb > 0.0 { format!("{:.1} of {:.0} GB", r.used_gb, r.disk_gb) } else { "none yet".into() });
                     f(7, "SSH", format!("127.0.0.1, port {}", r.room.ssh_port));
                 });
+                if on && s.held { ui::dim(ui, format!("A paused machine may stay for {} with this lender, and you can close this program meanwhile. When that time is over, or the lender's hours or credits are, it is shut down. If you are not connected then, it is like pulling the plug, so save your work first.", spare_room::grant::span(s.hold_minutes))); }
                 if on && n.unsent_mb > 0 { ui::dim(ui, format!("{} MB is still on its way to your disk.", n.unsent_mb)); }
                 if !s.why.is_empty() { ui::warn(ui, &s.why); }
             }
@@ -413,10 +574,12 @@ impl Rooms {
                     if on {
                         if ui::main_button(ui, "Open the screen").clicked() { self.screen(&id, ui.ctx()); }
                         if r.room.user.is_some() && ui.button("Open a terminal").clicked() { self.act(Do::Terminal { id: id.clone() }); }
+                        let held = st.is_some_and(|s| s.held);
+                        if st.is_some_and(|s| s.state != State::Stopping) && ui.button(if held { "Continue" } else { "Pause" }).on_hover_text("A paused machine is back in seconds, just as you left it").clicked() { self.act(Do::Hold { id: id.clone(), on: !held }); }
                         if ui.button("Shut down").clicked() { self.act(Do::Stop { id: id.clone(), now: false }); }
                         if ui::danger(ui, true, "Switch off now").clicked() { self.sure = Some((id.clone(), false)); }
                     } else {
-                        ui.add_enabled_ui(st.is_some_and(|s| s.can_start), |ui| if ui::main_button(ui, "Start the machine").clicked() { self.act(Do::Start { id: id.clone() }); });
+                        ui.add_enabled_ui(st.is_some_and(|s| s.can_start) && !r.starting, |ui| if ui::main_button(ui, if r.starting { "Starting" } else { "Start the machine" }).clicked() { self.act(Do::Start { id: id.clone() }); });
                     }
                 });
                 if let Some(i) = &r.room.iso { ui.horizontal(|ui| { ui::dim(ui, format!("Installer disc: {i}")); if !on && ui.small_button("Remove").clicked() { self.act(Do::Iso { id: id.clone(), iso: String::new() }); } }); }
@@ -434,7 +597,7 @@ impl Rooms {
             }
             match self.sure.clone() {
                 Some((i, gone)) if i == id => {
-                    ui.label(if gone { "Remove this room? Its disk file stays on this PC." } else { "Switch it off, like pulling the plug?" });
+                    ui.label(if gone { format!("Remove this room? {}", r.room.disk.as_ref().map_or(String::new(), |d| format!("Its disk file stays on this PC: {d}"))) } else { "Switch it off, like pulling the plug?".into() });
                     ui.horizontal(|ui| { if ui::danger(ui, true, if gone { "Remove" } else { "Switch off" }).clicked() { self.sure = None; self.act(if gone { Do::Forget { id: id.clone() } } else { Do::Stop { id: id.clone(), now: true } }); } if ui.button("Cancel").clicked() { self.sure = None; } });
                 }
                 _ => { ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| if ui.small_button("Remove this room").clicked() { self.sure = Some((id.clone(), true)); }); }

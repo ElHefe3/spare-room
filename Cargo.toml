@@ -14,6 +14,7 @@ anyhow = "1"
 chacha20 = { version = "0.10.2", features = ["xchacha"] }
 chacha20poly1305 = "0.11"
 blake3 = "1"
+noq-proto = "1.7" # iroh's transport: for its congestion settings, which iroh does not pass on
 data-encoding = "2.11.1"
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 getrandom = "0.4.4"

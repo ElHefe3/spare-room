@@ -127,8 +127,8 @@ pub fn save_ppm(path: &str, i: &egui::ColorImage) {
 }
 
 /// Runs until Quit: shows the window, and waits beside the clock while it is closed.
-pub fn live<P: Page + 'static>(title: &'static str, size: [f32; 2], only: host::Only, can_stop: bool, state: impl Fn() -> (State, &'static str) + 'static, stop: impl Fn() + 'static, page: impl Fn(&Context) -> P + 'static) -> Result<()> {
-    let (tray, only, quit) = (Rc::new(Tray::new(can_stop)), Rc::new(only), Rc::new(Cell::new(false)));
+pub fn live<P: Page + 'static>(title: &'static str, size: [f32; 2], only: Rc<host::Only>, can_stop: bool, state: impl Fn() -> (State, &'static str) + 'static, stop: impl Fn() + 'static, page: impl Fn(&Context) -> P + 'static) -> Result<()> {
+    let (tray, only, quit) = (Rc::new(Tray::new(can_stop)), only, Rc::new(Cell::new(false)));
     let (state, stop, page): (Rc<dyn Fn() -> (State, &'static str)>, Rc<dyn Fn()>, _) = (Rc::new(state), Rc::new(stop), Rc::new(page));
     let (tx, typed) = std::sync::mpsc::channel();
     if cfg!(debug_assertions) { std::thread::spawn(move || { for l in std::io::stdin().lines().map_while(Result::ok) { let _ = tx.send(l); } }); }

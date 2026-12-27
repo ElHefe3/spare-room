@@ -9,7 +9,7 @@ async fn speed() {
     let mut x = 1u64;
     std::fs::write(&img, (0..64 << 20).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x as u8 }).collect::<Vec<u8>>()).unwrap();
     let homes = Arc::new(vec![Home::open(&img, false, [1; 16]).unwrap()]);
-    let (a, b) = (link::endpoint(iroh::SecretKey::generate(), false, 0).await.unwrap(), link::endpoint(iroh::SecretKey::generate(), false, 0).await.unwrap());
+    let (a, b) = (link::endpoint(iroh::SecretKey::generate(), false, 0, None).await.unwrap(), link::endpoint(iroh::SecretKey::generate(), false, 0, None).await.unwrap());
     let to = a.addr();
     let h = homes.clone();
     tokio::spawn(async move { let c = a.accept().await.unwrap().await.unwrap(); while let Ok((s, mut r)) = c.accept_bi().await { let h = h.clone(); tokio::spawn(async move { let mut k = [0]; r.read_exact(&mut k).await.unwrap(); let _ = disk::serve(h, s, r).await; }); } });

@@ -142,9 +142,11 @@ pub async fn run(mut from: mpsc::Receiver<Vec<u8>>, to: mpsc::Sender<Vec<u8>>, m
     let wake = Arc::new(Notify::new());
     let mut flows: HashMap<(u16, Ipv4Addr, u16), (mpsc::Sender<Vec<u8>>, Instant)> = HashMap::new();
     let (udp_tx, mut udp_rx) = mpsc::channel::<Vec<u8>>(256);
-    let mut next_port = 49152u16;
+    // Not always from the same one: after this program was restarted, the machine still knows the ports of before,
+    // and takes a new connection from one of those for an old one.
+    let mut next_port = 49152 + u16::from_le_bytes(crate::disk::random::<2>()) % 16384;
     let buf = |n| tcp::SocketBuffer::new(vec![0; n]);
-    let socket = || { let mut s = tcp::Socket::new(buf(512 << 10), buf(512 << 10)); s.set_nagle_enabled(false); s.set_ack_delay(None); s.set_keep_alive(Some(smoltcp::time::Duration::from_secs(60))); s };
+    let socket = || { let mut s = tcp::Socket::new(buf(1 << 20), buf(2 << 20)); s.set_nagle_enabled(false); s.set_ack_delay(None); s.set_keep_alive(Some(smoltcp::time::Duration::from_secs(60))); s };
     loop {
         // everything that can move, moves
         iface.poll(now(), &mut dev, &mut sockets);

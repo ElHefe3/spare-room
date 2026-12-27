@@ -14,7 +14,7 @@ def wait(f,t):
         time.sleep(.3)
     return False
 try:
-    assert wait(lambda:l.state()['link']=='Connected',30),l.state()['link']
+    assert wait(lambda:l.state()['link'].startswith('Connected'),30),l.state()['link']
     r=l.state()['rules']; r.update(open=True,cores=3,cpu_percent=70,gpu=False,ram_mb=512,storage_gb=10,net_mbps=0,keep_copy=keep); l.say({'do':'rules','rules':r})
     room=u.state()['rooms'][0]; i=room['id']; wait(lambda:u.state()['rooms'][0]['path'],5); print('path:',u.state()['rooms'][0]['path'],flush=True)
     S=['ssh','-p',str(room['room']['ssh_port']),'-i',data+'/use/ssh_key','-o','IdentitiesOnly=yes','-o','StrictHostKeyChecking=no','-o','UserKnownHostsFile=/dev/null','-o','ConnectTimeout=3','arch@127.0.0.1']

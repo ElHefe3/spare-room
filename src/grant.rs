@@ -15,6 +15,9 @@ pub struct Rules {
     pub storage_gb: u32,
     /// Leave the encrypted copy on this PC between starts. The borrower has the key.
     pub keep_copy: bool,
+    /// How long a paused machine may stay in this PC's memory, in minutes. The borrower can pause it,
+    /// and it pauses by itself when the connection is gone.
+    pub hold_minutes: u32,
     /// Speed limit in each direction, megabits per second. 0 = no limit.
     pub net_mbps: u32,
     /// Lend the graphics card. Its work always waits for the owner's own programs.
@@ -41,7 +44,7 @@ pub struct Prices { pub core_hour: f64, pub ram_gb_hour: f64, pub net_gb: f64, p
 
 impl Default for Rules {
     fn default() -> Self {
-        Self { open: false, cores: 2, cpu_percent: 25, ram_mb: 2048, storage_gb: 5, keep_copy: false, net_mbps: 50, gpu: false, gpu_percent: 50, hours: None, away_only: false, credits: Default::default(), prices: Default::default() }
+        Self { open: false, cores: 2, cpu_percent: 25, ram_mb: 2048, storage_gb: 5, keep_copy: false, hold_minutes: 30, net_mbps: 50, gpu: false, gpu_percent: 50, hours: None, away_only: false, credits: Default::default(), prices: Default::default() }
     }
 }
 impl Default for Credits { fn default() -> Self { Self { on: true, left: 100.0, refill: 100.0, every: Every::Week, next: 0 } } }
@@ -59,6 +62,7 @@ impl Rules {
         self.ram_mb = self.ram_mb.clamp(512, (pc.ram_mb / 4 * 3).max(512));
         self.gpu_percent = self.gpu_percent.clamp(10, 100);
         self.storage_gb = self.storage_gb.clamp(1, 2000);
+        self.hold_minutes = self.hold_minutes.clamp(5, 7 * 24 * 60);
         let ok = |v: f64, most: f64| if v.is_finite() { v.clamp(0.0, most) } else { 0.0 };
         (self.credits.left, self.credits.refill) = (ok(self.credits.left, 1e6), ok(self.credits.refill, 1e6));
         let p = &mut self.prices;
@@ -101,8 +105,17 @@ pub struct Now { pub cpu: f64, pub ram_mb: u32, pub storage_mb: u32, pub unsent_
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Shared {
     pub state: State, pub why: String, pub can_start: bool,
-    pub cores: u32, pub cpu_percent: u32, pub ram_mb: u32, pub storage_gb: u32, pub keep_copy: bool, pub net_mbps: u32, pub gpu: bool, pub gpu_percent: u32,
+    pub cores: u32, pub cpu_percent: u32, pub ram_mb: u32, pub storage_gb: u32, pub keep_copy: bool,
+    /// paused because the borrower asked; and how long a paused machine may stay
+    pub held: bool, pub hold_minutes: u32,
+    pub net_mbps: u32, pub gpu: bool, pub gpu_percent: u32,
     pub credits: Option<f64>, pub per_hour: f64, pub now: Now,
+}
+
+/// "30 minutes", "2 hours", "3 days".
+pub fn span(minutes: u32) -> String {
+    let (n, w) = if minutes.is_multiple_of(1440) { (minutes / 1440, "day") } else if minutes.is_multiple_of(60) { (minutes / 60, "hour") } else { (minutes, "minute") };
+    format!("{n} {w}{}", if n == 1 { "" } else { "s" })
 }
 
 #[cfg(test)]
