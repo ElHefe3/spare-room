@@ -1,0 +1,28 @@
+SPARE ROOM - FOR THE PERSON USING THE OTHER PC
+
+BEFORE THE FIRST TIME
+1. Unpack the whole .zip into a folder of your own.
+2. In your router, forward UDP port 47800 to this PC. Without it you may end up on a public relay, which is very
+   slow (about 50 KB a second). The program shows this PC's address under "Make the connection faster".
+3. If Windows asks whether spare-room-use may use the network, allow it, for private and public networks.
+
+START
+1. Start spare-room-use.exe and switch on "Over the internet". Wait for "Ready for the internet".
+2. "Invite a lender", and send the invite to the lender. It works once, for 15 minutes.
+3. Compare the check number with the lender.
+4. Choose "Arch Linux, ready to use" (downloads about 550 MB once), then "Start the machine".
+   The very first start takes about five minutes when the two PCs are far apart. Later ones take about half a
+   minute, if the lender keeps the copy.
+
+IN A TEST BETWEEN TWO HOMES
+The program notes by itself how you are connected, how long each start takes until the machine answers, the
+speed, and every error: "Show the log file". With "Show my log to the borrower" switched on at the lender, their
+side is in there as well.
+What it cannot note is how things feel. Write down, with the time:
+- typing in the terminal, and moving a window on the screen;
+- pause, wait ten minutes, Continue: is everything still there?
+
+Everything the machine does online comes from your internet address. The lender can read the memory of a running
+machine, so do not keep passwords or private keys in it.
+
+The licences of everything in here, and where to find the source code: engine\licences\SOURCES.txt

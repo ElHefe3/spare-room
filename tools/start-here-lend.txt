@@ -1,0 +1,38 @@
+SPARE ROOM - FOR THE PERSON LENDING THEIR PC
+
+You lend part of this PC to someone you trust. They get a virtual machine on it. You set the limits, you see
+what it uses, and you can stop it at any time.
+
+BEFORE THE FIRST TIME
+1. Switch on "Windows Hypervisor Platform":
+   Start menu > "Turn Windows features on or off" > tick "Windows Hypervisor Platform" > OK > restart.
+   Without it the machine cannot start. If it is missing after that, virtualization is switched off in the
+   PC's BIOS (it is called Intel VT-x, AMD-V or SVM there).
+2. Unpack the whole .zip into a folder of your own. Do not start it from inside the .zip.
+
+START
+1. Start spare-room-lend.exe. Windows may say that it does not know the program: it has no signature yet.
+   "More info" > "Run anyway", if you got it from the person you trust.
+2. Switch on "Connect over the internet".
+3. Paste the invite you were sent, and choose Pair. An invite works once, for 15 minutes.
+4. Compare the check number with the other person, by phone for example. It must be the same on both sides.
+5. Set the limits (memory, processor, storage). Tick "Keep the encrypted copy between starts": it makes later
+   starts much quicker. The first start fetches about 300 MB.
+6. Switch Sharing on.
+
+FOR THE TEST
+Switch on "Show my log to the borrower". Then the other person can see what goes wrong on this side too: the
+connection, the machine, errors, how busy this PC is and how much memory is free. It is off until you switch
+it on, and you can switch it off again at any time. "Show the log file" shows you exactly what is in it.
+
+Your PC should not go to sleep while the machine is on.
+Closing the window leaves an icon beside the clock. "Stop now" there or in the window ends the machine at once,
+Quit ends the program.
+
+WHAT YOU SHOULD KNOW
+- This is a first version for trying out. Nobody else has checked its security yet.
+- It cannot open your files or use your home network. No sandbox is perfect, so lend only to people you trust.
+- What the machine does online goes through the other person's connection, not yours.
+- To remove it: run  spare-room-lend.exe --uninstall  and delete this folder.
+
+The licences of everything in here, and where to find the source code: engine\licences\SOURCES.txt

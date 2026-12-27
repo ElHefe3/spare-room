@@ -17,6 +17,7 @@
 //! was not yet made safe is `loose`: the lender holds on to it. Each time the borrower opens the disk
 //! it picks a new number (`epoch`); when that number changes, by a restart or a power cut there, loose
 //! blocks are sent again.
+use crate::note;
 use crate::link::{Disk, Live, Meter, kind};
 use anyhow::{Context, Result, bail, ensure};
 use chacha20::{XChaCha20, cipher::{KeyIvInit, StreamCipher}};
@@ -220,7 +221,7 @@ struct Seen { all: HashSet<u64>, list: Vec<u64>, until: Instant, told: bool }
 
 pub struct Cache {
     index: u8, pub info: Disk, file: File, slots: u64, key: [u8; 32], session: Session, salts: Vec<[u8; 16]>, keep: Option<Keep>,
-    closed: AtomicBool, /** held for reading during each write to the working copy: at the end, none may be left */ gate: RwLock<()>, early: Mutex<Early>, room: Notify, /** blocks the machine had to wait for, and for how many ms in all */ waited: (AtomicU64, AtomicU64), runs: Mutex<Vec<Run>>, seen: Mutex<Seen>, pub kept: AtomicU64,
+    closed: AtomicBool, /** held for reading during each write to the working copy: at the end, none may be left */ gate: RwLock<()>, early: Mutex<Early>, room: Notify, /** blocks the machine had to wait for, and for how many ms in all */ pub waited: (AtomicU64, AtomicU64), runs: Mutex<Vec<Run>>, seen: Mutex<Seen>, pub kept: AtomicU64,
     map: Mutex<Map>, locks: Vec<tokio::sync::Mutex<()>>, settling: tokio::sync::Mutex<()>,
     /// every new version is higher than this, the highest one in a kept copy
     least: u64, /** the working copy cannot be read any more */ broken: AtomicBool,
@@ -267,7 +268,7 @@ impl Cache {
         let file = File::options().read(true).write(true).create(true).truncate(false).open(path)?;
         let slots = (limit / CHUNK).max(64);
         let key = keep.as_ref().map_or_else(random, |k| k.key);
-        let (map, mut salts) = keep.as_ref().and_then(|k| restore(k, &info, slots).inspect_err(|e| eprintln!("the kept copy is not used: {e:#}")).ok()).unwrap_or_default();
+        let (map, mut salts) = keep.as_ref().and_then(|k| restore(k, &info, slots).inspect_err(|e| note!("the kept copy is not used: {e:#}")).ok()).unwrap_or_default();
         file.set_len(map.next * CHUNK)?;
         salts.push(random()); // the last one is this run's
         let kept = map.chunks.len() as u64 * CHUNK;
@@ -377,8 +378,8 @@ impl Cache {
             let crowded = lane.is_none() && op == WRITE && r.is_err();
             match r {
                 Ok(Ok(b)) => return Some(b),
-                Ok(Err(e)) => if turn == 3 { eprintln!("disk: {e:#}; still trying") },
-                Err(_) => if !crowded { eprintln!("disk: no answer; trying again") },
+                Ok(Err(e)) => if turn == 3 { note!("disk: {e:#}; still trying") },
+                Err(_) => if !crowded { note!("disk: no answer; trying again") },
             }
             // what of it still waits to be sent must not travel beside the next try
             if let Some(mut s) = out { let _ = s.reset(0u32.into()); }
@@ -458,7 +459,7 @@ impl Cache {
                 if d.is_ok() || x.dirty { return d; }
                 if x.safe >= x.version {
                     // damaged on the lender's disk, but safe at the borrower: drop it and fetch it again
-                    eprintln!("disk: a block of the working copy was damaged; fetching it again");
+                    note!("disk: a block of the working copy was damaged; fetching it again");
                     m.chunks.remove(&n); m.order.remove(&x.used); m.free.push(x.at);
                     continue;
                 }
@@ -490,7 +491,7 @@ impl Cache {
                 Err(e) => {
                     // perhaps a passing fault; but if it stays, the machine has to hear of it, not wait for ever
                     tries += 1;
-                    eprintln!("disk: {e:#} (try {tries})");
+                    note!("disk: {e:#} (try {tries})");
                     if tries == 5 { self.broken.store(true, Relaxed); self.clean.notify_waiters(); }
                     if tries >= 5 || self.closed.load(Relaxed) { tokio::time::sleep(Duration::from_secs(1)).await; return; }
                     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -498,7 +499,7 @@ impl Cache {
             }
         };
         let Some(a) = self.ask(WRITE, n * CHUNK, CHUNK as u32, slot.version, &pack(&d)).await else { return };
-        let Some((_, epoch)) = answer(&a) else { eprintln!("disk: a damaged answer"); return };
+        let Some((_, epoch)) = answer(&a) else { note!("disk: a damaged answer"); return };
         let mut m = self.map.lock().unwrap();
         self.meet(&mut m, epoch);
         self.arrived(&mut m, n, slot.version);
@@ -707,11 +708,11 @@ impl Cache {
         };
         let ok = self.info.read_only || tokio::select! { r = self.flush() => r.is_ok(), _ = stuck => false };
         { let _g = self.gate.write().unwrap(); self.closed.store(true, Relaxed); }
-        if cfg!(debug_assertions) { eprintln!("disk: the machine waited for {} blocks, {} s in all; at most {:.0} were sent early at once", self.waited.0.load(Relaxed), self.waited.1.load(Relaxed) / 1000, self.early.lock().unwrap().flow.most); }
+        { note!("disk: the machine waited for {} blocks, {} s in all; at most {:.0} were sent early at once", self.waited.0.load(Relaxed), self.waited.1.load(Relaxed) / 1000, self.early.lock().unwrap().flow.most); }
         self.clean.notify_waiters();
         self.work.notify_one();
         // only after the borrower confirmed that all is safely on disk; otherwise the next start begins afresh
-        if ok && let Some(k) = &self.keep && let Err(e) = self.write_index(k) { eprintln!("the copy will not be kept: {e:#}"); }
+        if ok && let Some(k) = &self.keep && let Err(e) = self.write_index(k) { note!("the copy will not be kept: {e:#}"); }
         ok
     }
     fn write_index(&self, k: &Keep) -> Result<()> {
@@ -834,7 +835,7 @@ pub fn nbd(sock: uds_windows::UnixStream, disks: Vec<Arc<Cache>>, rt: tokio::run
                 3 => c.flush().await.map(|_| vec![]),
                 _ => Err(anyhow::anyhow!("unknown request {op}")),
             };
-            let (e, d) = match res { Ok(d) => (0u32, d), Err(e) => { eprintln!("disk: {e:#}"); (5, vec![]) } };
+            let (e, d) = match res { Ok(d) => (0u32, d), Err(e) => { note!("disk: {e:#}"); (5, vec![]) } };
             let out = [&0x67446698u32.to_be_bytes()[..], &e.to_be_bytes(), &id, &d].concat();
             let _ = tokio::task::spawn_blocking(move || tx.send(out)).await;
         });

@@ -13,7 +13,7 @@ There are two programs:
 
 ## Use it
 
-Both PCs need the same version of Spare Room. Both programs are native windows (egui). Closing a window leaves the icon beside the clock, where **Quit** ends the program. Starting a program again shows the window of the one that is running.
+Both PCs need the same version of Spare Room. The lender's PC needs the Windows feature **Windows Hypervisor Platform** ("Turn Windows features on or off"). Both programs are native windows (egui). Closing a window leaves the icon beside the clock, where **Quit** ends the program. Starting a program again shows the window of the one that is running.
 
 1. Borrower: start `spare-room-use`, choose **Invite a lender**, and send the invite to the lender over a channel you trust. It works once, for 15 minutes.
 2. Lender: start `spare-room-lend`, paste the invite, choose **Pair**. Both windows show the same six-digit check number.
@@ -22,6 +22,8 @@ Both PCs need the same version of Spare Room. Both programs are native windows (
 5. Borrower: when you stop for a while, **Pause** the machine. It is back in seconds, just as you left it, and you may close your program meanwhile. **Shut down** gives the lender's memory back.
 
 By default the two PCs only find each other on the same network or a VPN. Switch on **Over the internet** in both; it works at once, without a restart, but see [Far apart](#far-apart). It uses iroh's public relay servers, which cannot read the traffic but do see both internet addresses.
+
+Both programs keep a log (**Show the log file**): the connection, each start and how long it took, errors. Never an invite, a key, or what goes through the machine. The lender can choose to show theirs to the borrower, to find problems together; that is off by default.
 
 `spare-room-lend --uninstall` removes its settings and the sandbox profile.
 
@@ -105,6 +107,7 @@ Needs Rust and an unpacked MSYS2 QEMU for Windows.
 
 ```
 python tools/make-engine.py PATH/TO/ucrt64
+python tools/make-licences.py PATH/TO/ucrt64 FOLDER/WITH/THE/PACKAGES
 cargo build --release
 python tools/make-folders.py
 cargo test
@@ -114,7 +117,7 @@ cargo test
 
 MIT, see [LICENSE](LICENSE).
 
-QEMU is not part of this repository. It is a separate program under the GPL version 2. `tools/make-folders.py` does **not** add its licence texts yet: do that, and offer its source, before giving this to anyone else. Everything else is Rust; there is no web server and no browser part.
+QEMU is not part of this repository. It is a separate program under the GPL version 2. `tools/make-licences.py` collects its licence texts and those of all libraries, with the address of each source, in `engine/licences`; they have to go along when you pass the programs on. Everything else is Rust; there is no web server and no browser part.
 
 ## What is not done
 

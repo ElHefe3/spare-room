@@ -142,6 +142,8 @@ pub async fn recv<T: DeserializeOwned>(r: &mut RecvStream) -> Result<T> {
 pub enum Tell {
     Hello { secret: Option<String>, name: String },
     Status(crate::grant::Shared),
+    /// Lines of the lender's log, if the lender allows it.
+    Log { lines: Vec<String> },
     /// The answer to `Ask::Start`: until it comes, the borrower does not know which run its disk belongs to.
     Started { session: String, why: Option<String> },
     /// The blocks this start needed: worth sending at once the next time.

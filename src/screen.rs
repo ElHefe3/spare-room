@@ -1,5 +1,6 @@
 //! Shows a machine's screen in a window and sends it the keyboard and mouse (the RFB protocol that
 //! QEMU speaks). Every size that arrives is checked: the other PC is not taken at its word.
+use crate::note;
 use crate::link::{self, Live, kind};
 use anyhow::{Context as _, Result, bail, ensure};
 use egui::{Color32, ColorImage, Context, Event, Key, Modifiers, PointerButton, Pos2, Sense, TextureHandle, Ui, vec2};
@@ -7,7 +8,7 @@ use std::sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering::Relaxed}};
 use tokio::{io::{AsyncRead, AsyncReadExt, AsyncWriteExt}, sync::mpsc};
 
 #[derive(Default)]
-struct Picture { w: usize, h: usize, px: Vec<Color32>, fresh: bool, note: String, count: u64 }
+struct Picture { w: usize, h: usize, px: Vec<Color32>, fresh: bool, note: String, count: u64, /** when a key was pressed that no picture has followed yet; and how long the last ones took, in ms */ key: Option<std::time::Instant>, lag: Vec<u32> }
 pub struct Screen { pic: Arc<Mutex<Picture>>, keys: mpsc::UnboundedSender<(u64, Vec<u8>)>, /** counts the connections that have shown a picture; and the one that our input is meant for */ turn: Arc<AtomicU64>, mine: u64, closed: Arc<AtomicBool>, tex: Option<TextureHandle>, mods: Modifiers, mask: u8, last: (u16, u16, u8) }
 
 impl Screen {
@@ -21,7 +22,7 @@ impl Screen {
             while !c.load(Relaxed) {
                 let e = async { let (s, r) = link::open(&live.get().await, kind::SCREEN, 2).await?; watch(r, s, &mut rx, &turn2, &p, &ctx, &c).await }.await;
                 if c.load(Relaxed) { return; }
-                if let Err(e) = e { eprintln!("screen: {e:#}"); }
+                if let Err(e) = e { note!("screen: {e:#}"); }
                 p.lock().unwrap().note = "No picture: the machine is off or restarting".into();
                 ctx.request_repaint();
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
@@ -31,12 +32,14 @@ impl Screen {
         Self { pic, keys, turn, mine: 0, closed, tex: None, mods: Modifiers::NONE, mask: 0, last: (0, 0, 0) }
     }
     fn key(&self, down: bool, sym: u32) { self.send([&[4, down as u8, 0, 0][..], &sym.to_be_bytes()].concat()); }
-    fn send(&self, b: Vec<u8>) { let _ = self.keys.send((self.mine, b)); }
+    fn send(&self, b: Vec<u8>) { if b.first() == Some(&4) && b[1] == 1 { self.pic.lock().unwrap().key.get_or_insert_with(std::time::Instant::now); } let _ = self.keys.send((self.mine, b)); }
     fn tap(&self, held: &[u32], sym: u32) { for k in held { self.key(true, *k); } self.key(true, sym); self.key(false, sym); for k in held.iter().rev() { self.key(false, *k); } }
     pub fn ctrl_alt_del(&self) { self.tap(&[CTRL, ALT], 0xffff); }
     pub fn save(&self, path: &str) { let p = self.pic.lock().unwrap(); if p.w > 0 { crate::ui::save_ppm(path, &ColorImage::new([p.w, p.h], p.px.clone())); } }
     /// Types plain text on the machine's keyboard; `~` is Enter.
     pub fn type_text(&mut self, t: &str) { self.mine = self.turn.load(Relaxed); for c in t.chars() { if c == '~' { self.tap(&[], 0xff0d) } else if (0x21..0x7f).any(|b| shifted(b) == c as u32 && b != c as u32) { self.tap(&[SHIFT], c as u32) } else { self.tap(&[], c as u32) } } }
+    /// From a key press to the next picture, in ms, since the last time this was asked: (the middle one, the longest).
+    pub fn lag(&self) -> Option<(u32, u32)> { let mut l = std::mem::take(&mut self.pic.lock().unwrap().lag); l.sort(); Some((*l.get(l.len() / 2)?, *l.last()?)) }
     /// how many pictures have arrived
     pub fn count(&self) -> u64 { self.pic.lock().unwrap().count }
     /// (width, height)
@@ -187,7 +190,7 @@ async fn watch(r: impl AsyncRead + Unpin, mut s: iroh::endpoint::SendStream, key
                         }
                     }
                     ctx.request_repaint();
-                    { let mut p = pic.lock().unwrap(); p.count += 1; if drawn && mine.load(Relaxed) == 0 { mine.store(turn.fetch_add(1, Relaxed) + 1, Relaxed); p.note.clear(); } }
+                    { let mut p = pic.lock().unwrap(); p.count += 1; if drawn && let Some(t) = p.key.take() { let ms = t.elapsed().as_millis() as u32; if ms < 20_000 && p.lag.len() < 1000 { p.lag.push(ms); } } if drawn && mine.load(Relaxed) == 0 { mine.store(turn.fetch_add(1, Relaxed) + 1, Relaxed); p.note.clear(); } }
                     let _ = tx.send([&[REPORT][..], &r.n.to_be_bytes()].concat());
                 }
                 1 => { skip(&mut r, 3).await?; let n = r.read_u16().await? as usize; skip(&mut r, n * 6).await?; }

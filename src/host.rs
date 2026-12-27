@@ -1,4 +1,5 @@
 //! Facts about this PC, read from Windows. They are shown to the owner only.
+use crate::note;
 use crate::grant::Pc;
 use std::mem::{size_of, zeroed};
 use windows_sys::Win32::{Foundation::FILETIME, System::{SystemInformation::*, Threading::GetSystemTimes}, UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO}};
@@ -52,7 +53,7 @@ pub fn save(path: &std::path::Path, v: &impl serde::Serialize) {
         drop(f);
         std::fs::rename(&t, path)
     };
-    if let Err(e) = go() { eprintln!("saving {}: {e}", path.display()); }
+    if let Err(e) = go() { note!("saving {}: {e}", path.display()); }
 }
 
 /// Reads how much of the graphics card one program uses, from Windows' own counters.
@@ -110,7 +111,7 @@ impl Only {
 /// These programs may start without a console: without this, an error at the start would go unseen.
 pub fn complain(e: &anyhow::Error) {
     let w = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
-    eprintln!("{e:#}");
+    note!("{e:#}");
     if std::env::args().any(|a| a == "--quiet") { return; }
     unsafe { windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(std::ptr::null_mut(), w(&format!("Spare Room could not start.\n\n{e:#}")).as_ptr(), w("Spare Room").as_ptr(), 0x10); }
 }
@@ -133,6 +134,8 @@ pub fn fine_timers(on: bool) {
         } else { timeEndPeriod(1); }
     }
 }
+/// Shows a file in its folder.
+pub fn show_file(p: &std::path::Path) { let _ = std::process::Command::new("explorer.exe").arg(format!("/select,{}", p.display())).spawn(); }
 /// This PC's address in its own network, for setting up the router.
 pub fn lan_address() -> Option<std::net::Ipv4Addr> {
     // no packet is sent: this only asks Windows which way it would go

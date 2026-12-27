@@ -1,4 +1,5 @@
 //! One virtual machine: QEMU inside the sandbox, with its disk and network cable in our hands.
+use crate::note;
 use crate::{disk::{Cache, Keep, nbd}, gateway::read_frame, grant::Rules, link::{Boot, Live, Meter, kind, unhex}, sandbox::{Boxed, Limits, Usage, forget}};
 use anyhow::{Context, Result, ensure};
 use std::{fs::File, io::{BufRead, BufReader, Read, Write}, path::{Path, PathBuf}, sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed}}, time::{Duration, Instant}};
@@ -15,6 +16,8 @@ pub struct Machine {
     boxed: Boxed, /** QEMU's controls: the socket, or what waits for it */ qmp: Arc<Mutex<(Option<UnixStream>, Vec<u8>)>>, _stdin: File, dir: PathBuf, pub disks: Vec<Arc<Cache>>,
     /// The machine asked for a restart (QEMU ends; the caller starts it again).
     pub restart: Arc<AtomicBool>,
+    /// what QEMU said about its end; and whether it has said all it had to say
+    reason: Arc<Mutex<String>>, heard: Arc<AtomicBool>,
     pub cores: u32, pub ram_mb: u32, pub gpu: bool,
     /// how many pauses QEMU has finished; and whether one of the graphics card's rests is going on
     paused: watch::Receiver<u64>, pub resting: Arc<AtomicBool>,
@@ -53,7 +56,7 @@ impl Machine {
         std::thread::spawn(move || {
             for s in l.incoming().take(n).flatten() {
                 let (c, h) = (c.clone(), h.clone());
-                std::thread::spawn(move || { if let Err(e) = nbd(s, c, h) { eprintln!("disk connection ended: {e:#}"); } });
+                std::thread::spawn(move || { if let Err(e) = nbd(s, c, h) { note!("disk connection ended: {e:#}"); } });
             }
         });
         let l = listen(&dir.join("net.sock"))?;
@@ -83,6 +86,8 @@ impl Machine {
         let (boxed, pipes) = Boxed::spawn(PROFILE, &exe, &a, &dir, &[engine], &[&dir], &log, &Limits { cpu_percent: rules.cpu_percent, memory_mb: rules.ram_mb as u64 + if rules.gpu { 1600 } else { 600 } })?;
         let restart = Arc::new(AtomicBool::new(false));
         let r2 = restart.clone();
+        let (reason, heard) = (Arc::new(Mutex::new(String::new())), Arc::new(AtomicBool::new(false)));
+        let (reason2, heard2) = (reason.clone(), heard.clone());
         std::thread::spawn(move || { let mut out = pipes.stdout; let _ = std::io::copy(&mut out, &mut std::io::sink()); });
         let qmp = Arc::new(Mutex::new((None::<UnixStream>, vec![])));
         let qmp2 = qmp.clone();
@@ -94,13 +99,19 @@ impl Machine {
             let Ok(mut w) = s.try_clone() else { return };
             { let mut q = qmp2.lock().unwrap(); if w.write_all(&q.1).is_err() { return; } q.0 = Some(w); }
             for l in BufReader::new(s).lines().map_while(Result::ok) {
-                if l.contains("\"SHUTDOWN\"") && l.contains("guest-reset") { r2.store(true, Relaxed); }
+                if l.contains("\"SHUTDOWN\"") {
+                    let why = l.split("\"reason\": \"").nth(1).and_then(|r| r.split('"').next()).unwrap_or("unknown");
+                    note!("machine: it ends, reason {why}");
+                    *reason2.lock().unwrap() = why.into();
+                    if why == "guest-reset" { r2.store(true, Relaxed); }
+                }
                 else if l.contains("\"id\": \"pause\"") { ptx.send_modify(|n| *n += 1); }
                 else if l.contains("\"RESUME\"") { going.send_replace(true); }
-                else if l.contains("\"error\"") { eprintln!("machine: {l}"); }
+                else if l.contains("\"error\"") || ["GUEST_PANICKED", "BLOCK_IO_ERROR", "WATCHDOG", "INTERNAL_ERROR"].iter().any(|e| l.contains(e)) { note!("machine: {l}"); }
             }
+            heard2.store(true, Relaxed);
         });
-        let m = Self { boxed, qmp, _stdin: pipes.stdin, dir, disks: caches, restart, cores: rules.cores, ram_mb: rules.ram_mb, gpu: rules.gpu, paused, resting: Arc::new(false.into()), viewers: Default::default(), running };
+        let m = Self { boxed, qmp, _stdin: pipes.stdin, dir, disks: caches, restart, reason, heard, cores: rules.cores, ram_mb: rules.ram_mb, gpu: rules.gpu, paused, resting: Arc::new(false.into()), viewers: Default::default(), running };
         m.tell("{\"execute\":\"qmp_capabilities\"}");
         m.disks[0].ahead(boot.ahead.clone());
         Ok(m)
@@ -121,9 +132,15 @@ impl Machine {
     pub fn power_button(&self) { self.tell("{\"execute\":\"system_powerdown\"}"); }
     /// Ends it now, whatever it is doing.
     pub fn kill(&self) { self.boxed.kill(); }
-    pub fn exited(&self) -> Option<u32> { self.boxed.exited() }
+    pub fn exited(&self) -> Option<u32> {
+        let code = self.boxed.exited()?;
+        // its last words may still be on their way, and they tell a restart from an end
+        for _ in 0..25 { if self.heard.load(Relaxed) { break; } std::thread::sleep(Duration::from_millis(20)); }
+        Some(code)
+    }
+    pub fn reason(&self) -> String { self.reason.lock().unwrap().clone() }
     pub fn usage(&self) -> Usage { self.boxed.usage() }
-    pub fn set_cpu(&self, p: u32) { if let Err(e) = self.boxed.set_cpu(p) { eprintln!("{e:#}"); } }
+    pub fn set_cpu(&self, p: u32) { if let Err(e) = self.boxed.set_cpu(p) { note!("{e:#}"); } }
     pub fn graphics_last(&self) -> bool { self.boxed.graphics_last() }
     pub fn pid(&self) -> u32 { self.boxed.pid }
     pub fn log(&self) -> String { std::fs::read_to_string(self.dir.with_extension("log")).unwrap_or_default() }

@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use iroh::{Watcher, endpoint::Connection};
 use serde::{Deserialize, Serialize};
-use spare_room::{disk::{self, Home, Ranges, random}, gateway::{self, Inward, read_frame}, grant::{Shared, State}, host, screen::Screen, ui, link::{self, Ask, Boot, Invite, Live, Tell, kind}};
+use spare_room::{disk::{self, Home, Ranges, random}, gateway::{self, Inward, read_frame}, grant::{Shared, State}, host, log, note, screen::Screen, ui, link::{self, Ask, Boot, Invite, Live, Tell, kind}};
 use std::{collections::{BTreeMap, HashMap}, path::{Path, PathBuf}, process::Command, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering::Relaxed}}, time::{Duration, Instant}};
 use tokio::sync::mpsc;
 
@@ -107,7 +107,7 @@ async fn guest(app: A, c: Connection) -> Result<()> {
                     kind::DISK => { let (h, session) = app.now.lock().unwrap().get(&key).and_then(|n| Some((n.homes.clone()?, n.session.clone()))).context("no disk is in use")?; app.touched(&key, &session); disk::serve(h, s, r).await }
                     kind::NET => cable(app, key, s, r).await,
                     _ => Ok(()),
-                }.inspect_err(|e| eprintln!("{e:#}"))
+                }.inspect_err(|e| note!("{e:#}"))
               } => r }
             });
         }
@@ -115,8 +115,9 @@ async fn guest(app: A, c: Connection) -> Result<()> {
     let a = app.clone(); let k2 = key.clone();
     let mut reader = tokio::spawn(async move { while let Ok(t) = link::recv::<Tell>(&mut r).await {
         let st = match t { Tell::Status(st) => st, Tell::Needed { blocks } => { a.learn(&k2, blocks); continue }
+            Tell::Log { lines } => { log::other(&lines); continue }
             Tell::Started { session, why } => {
-                if let Some(w) = why { eprintln!("not started: {w}"); }
+                if let Some(w) = why { note!("not started: {w}"); }
                 if let Some(n) = a.now.lock().unwrap().get_mut(&k2) && n.starting.as_ref() == Some(&session) { n.starting = None; }
                 continue
             }
@@ -124,7 +125,7 @@ async fn guest(app: A, c: Connection) -> Result<()> {
         // this program was restarted while the machine kept running: give it its disk back
         let lost = st.state != State::Off && a.now.lock().unwrap().get(&k2).is_some_and(|n| n.homes.is_none());
         let session = a.room(&k2).map(|r| r.session).unwrap_or_default();
-        let homes = if lost { a.homes(&k2, &session).inspect_err(|e| eprintln!("{e:#}")).ok() } else { None };
+        let homes = if lost { a.homes(&k2, &session).inspect_err(|e| note!("{e:#}")).ok() } else { None };
         let mut n = a.now.lock().unwrap(); let n = n.entry(k2.clone()).or_default(); n.status = Some(st);
         if let Some(h) = homes { (n.homes, n.session) = (Some(Arc::new(h)), session); }
     } });
@@ -164,13 +165,48 @@ async fn cable(app: A, key: String, mut s: iroh::endpoint::SendStream, mut r: ir
     Ok(())
 }
 
+/// Notes what changes, and every ten seconds how things are.
+async fn watcher(app: A) {
+    let (mut before, mut net, mut told): (HashMap<String, (String, String)>, String, _) = (HashMap::new(), String::new(), Instant::now());
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let v = view(&app);
+        if v.net != net { note!("network: {}", v.net); net = v.net; }
+        let now = told.elapsed() > Duration::from_secs(10);
+        if now { told = Instant::now(); }
+        for r in v.rooms {
+            let way = if !r.online { "not connected".to_string() } else { r.path.rsplit_once(", ").map_or(String::new(), |p| p.0.into()) };
+            let state = r.status.as_ref().map_or(String::new(), |s| format!("{:?}{}{}", s.state, if s.why.is_empty() { "" } else { ": " }, s.why));
+            let b = before.entry(r.id).or_default();
+            if b.0 != way && !(way.is_empty() && r.online) { note!("room: {way}{}", r.path.rsplit_once(',').map_or("", |p| p.1)); b.0 = way; }
+            if b.1 != state && !state.is_empty() { note!("room: the machine is {state}"); b.1 = state; }
+            if now && let Some(s) = r.status.filter(|s| s.state != State::Off) { note!("room: {:?}, {}, processor {:.0}%, to us {:.1} from us {:.1} Mbps, unsent {} MB", s.state, r.path, s.now.cpu, s.now.up_mbps, s.now.down_mbps, s.now.unsent_mb); }
+        }
+    }
+}
+/// Notes how long it takes until the machine can be reached: the first sign of its SSH.
+async fn measure(app: A, id: String, what: &'static str) {
+    use tokio::io::AsyncReadExt;
+    let Ok(room) = app.room(&id) else { return };
+    if room.user.is_none() { return; }
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(1200) {
+        let hello = async { let mut s = tokio::net::TcpStream::connect(("127.0.0.1", room.ssh_port)).await?; let mut b = [0; 4]; s.read_exact(&mut b).await?; anyhow::Ok(&b == b"SSH-") };
+        if let Ok(Ok(true)) = tokio::time::timeout(Duration::from_secs(8), hello).await { note!("MEASURED: the machine answers {:.0} s after {what}", t.elapsed().as_secs_f64()); return; }
+        let off = app.now.lock().unwrap().get(&id).and_then(|n| n.status.as_ref().map(|s| s.state == State::Off && n.starting.is_none())).unwrap_or(false);
+        if off && t.elapsed() > Duration::from_secs(10) { note!("MEASURED: after {what}, the machine went off before it answered ({:.0} s)", t.elapsed().as_secs_f64()); return; }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    note!("MEASURED: the machine did not answer within 20 minutes after {what}");
+}
+
 /// 127.0.0.1:port on this PC leads to the machine's SSH.
 async fn ssh_door(app: A, key: String) {
     let Ok(room) = app.room(&key) else { return };
     // the door of a removed room closes within two seconds
     let ours = || app.room(&key).is_ok_and(|r| r.ssh_port == room.ssh_port);
     let l = loop {
-        match tokio::net::TcpListener::bind(("127.0.0.1", room.ssh_port)).await { Ok(l) => break l, Err(e) => eprintln!("ssh port {}: {e}", room.ssh_port) }
+        match tokio::net::TcpListener::bind(("127.0.0.1", room.ssh_port)).await { Ok(l) => break l, Err(e) => note!("ssh port {}: {e}", room.ssh_port) }
         tokio::time::sleep(Duration::from_secs(3)).await;
         if !ours() { return; }
     };
@@ -268,13 +304,16 @@ fn act(app: &A, d: Do) -> Result<String> {
             let h = app.homes(&id, &session)?;
             let disks = h.iter().map(|h| h.info.clone()).collect();
             let ahead: Ranges = std::fs::read(app.ahead_file(&id)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+            let known: u64 = ahead.iter().map(|a| a.1 as u64).sum();
             if let Some(n) = app.now.lock().unwrap().get_mut(&id) { (n.homes, n.session, n.starting) = (Some(Arc::new(h)), session.clone(), Some(session.clone())); }
             let r = ask(&id, Ask::Start(Boot { disks, session, previous: (!r.session.is_empty()).then_some(r.session), key: r.copy_key, ahead }));
             if r.is_err() && let Some(n) = app.now.lock().unwrap().get_mut(&id) { n.starting = None; }
             r?;
+            note!("asked for a start, with {} blocks known from before", known);
+            tokio::spawn(measure(app.clone(), id, "the start"));
         }
-        Do::Stop { id, now } => ask(&id, Ask::Stop { now })?,
-        Do::Hold { id, on } => ask(&id, Ask::Hold { on })?,
+        Do::Stop { id, now } => { ask(&id, Ask::Stop { now })?; note!("asked to {}", if now { "switch it off" } else { "shut it down" }); }
+        Do::Hold { id, on } => { ask(&id, Ask::Hold { on })?; note!("asked to {}", if on { "pause" } else { "continue" }); if !on { tokio::spawn(measure(app.clone(), id, "Continue")); } }
         Do::Terminal { id } => {
             let r = app.room(&id)?;
             // (the copy's key is new for each disk; only a trace of it is shown)
@@ -411,7 +450,7 @@ async fn network(app: A, key: iroh::SecretKey) {
             Ok(e) => e,
             // the fixed port is only needed to be found again without the internet setting
             Err(e) => match link::endpoint(key.clone(), internet, 0, own.clone()).await {
-                Ok(e2) => { eprintln!("port {port}: {e:#}; using another"); e2 }
+                Ok(e2) => { note!("port {port}: {e:#}; using another"); e2 }
                 Err(e) => { say(&format!("The network did not start: {e:#}")); tokio::time::sleep(Duration::from_secs(5)).await; continue }
             },
         };
@@ -423,7 +462,7 @@ async fn network(app: A, key: iroh::SecretKey) {
         };
         let accept = async { while let Some(i) = ep.accept().await {
             let a = app.clone();
-            tokio::spawn(async move { match i.await { Ok(c) => if let Err(e) = guest(a, c).await { eprintln!("{e:#}"); }, Err(e) => eprintln!("connection: {e}") } });
+            tokio::spawn(async move { match i.await { Ok(c) => if let Err(e) = guest(a, c).await { note!("{e:#}"); }, Err(e) => note!("connection: {e}") } });
         } };
         tokio::select! { _ = online => {}, _ = accept => {}, _ = app.renet.notified() => {} }
         *app.ep.lock().unwrap() = None;
@@ -436,6 +475,8 @@ fn main() { if let Err(e) = start() { host::complain(&e); std::process::exit(1);
 fn start() -> Result<()> {
     let dir = host::data_dir("use")?;
     let Some(only) = host::Only::one(&dir) else { return Ok(()) };
+    log::open(&dir);
+    note!("started, version {}", env!("CARGO_PKG_VERSION"));
     let saved: Saved = match std::fs::read(dir.join("settings.json")) { Ok(b) => serde_json::from_slice(&b).context("settings.json is damaged")?, Err(_) => Saved { name: "Me".into(), ..Default::default() } };
     let key = link::key(&dir.join("key"))?;
     let me = *key.public().as_bytes();
@@ -446,15 +487,16 @@ fn start() -> Result<()> {
         let ids: Vec<String> = app.saved.lock().unwrap().rooms.keys().cloned().collect();
         for id in ids { tokio::spawn(ssh_door(app.clone(), id)); }
         tokio::spawn(network(app.clone(), key));
+        tokio::spawn(watcher(app.clone()));
     }
     let (a, c, h) = (app.clone(), app.clone(), rt.handle().clone());
     ui::live("My rooms", [820.0, 680.0], std::rc::Rc::new(only), false,
         move || if a.now.lock().unwrap().values().any(|n| n.status.as_ref().is_some_and(|s| s.state != State::Off)) { (State::Running, "Spare Room: a machine of yours is on") } else { (State::Off, "Spare Room: your rooms") },
         || {},
-        move |_| { let (name, relay) = { let s = c.saved.lock().unwrap(); (s.name.clone(), s.relay.clone()) }; Rooms { name, relay, app: c.clone(), rt: h.clone(), view: View::default(), seen: None, invite: String::new(), copied: false, error: String::new(), gb: 40, iso: String::new(), sure: None, screens: BTreeMap::new(), wanted: None } })
+        move |_| { let (name, relay) = { let s = c.saved.lock().unwrap(); (s.name.clone(), s.relay.clone()) }; Rooms { name, relay, app: c.clone(), rt: h.clone(), view: View::default(), seen: None, invite: String::new(), copied: false, error: String::new(), gb: 40, iso: String::new(), sure: None, screens: BTreeMap::new(), wanted: None, shown: (Instant::now(), 0) } })
 }
 
-struct Rooms { app: A, rt: tokio::runtime::Handle, view: View, seen: Option<Instant>, name: String, relay: String, invite: String, copied: bool, error: String, gb: u64, iso: String, sure: Option<(String, bool)>, screens: BTreeMap<String, Screen>, wanted: Option<String> }
+struct Rooms { app: A, rt: tokio::runtime::Handle, view: View, seen: Option<Instant>, name: String, relay: String, invite: String, copied: bool, error: String, gb: u64, iso: String, sure: Option<(String, bool)>, screens: BTreeMap<String, Screen>, wanted: Option<String>, /** when the screen was last noted, and its pictures by then */ shown: (Instant, u64) }
 impl Rooms {
     fn act(&mut self, d: Do) -> Option<String> { let r = act(&self.app, d); self.seen = None; match r { Ok(s) => { self.error.clear(); Some(s) } Err(e) => { self.error = format!("{e:#}"); None } } }
     fn screen(&mut self, id: &str, ctx: &egui::Context) {
@@ -463,7 +505,13 @@ impl Rooms {
     }
 }
 impl ui::Page for Rooms {
-    fn tick(&mut self, _: &egui::Context) { if self.seen.is_none_or(|t| t.elapsed() > Duration::from_millis(900)) { self.view = view(&self.app); self.seen = Some(Instant::now()); host::fine_timers(self.view.rooms.iter().any(|r| r.status.as_ref().is_some_and(|s| s.state != State::Off))); } }
+    fn tick(&mut self, _: &egui::Context) {
+        if self.shown.0.elapsed() > Duration::from_secs(10) {
+            let n = self.screens.values().map(|s| s.count()).sum::<u64>();
+            if let Some(s) = self.screens.values().next() && n > self.shown.1 { note!("screen: {:.1} pictures a second{}", (n - self.shown.1) as f64 / self.shown.0.elapsed().as_secs_f64(), s.lag().map_or(String::new(), |(a, b)| format!(", from a key to the next picture {a} ms, at most {b} ms"))); }
+            self.shown = (Instant::now(), n);
+        }
+        if self.seen.is_none_or(|t| t.elapsed() > Duration::from_millis(900)) { self.view = view(&self.app); self.seen = Some(Instant::now()); host::fine_timers(self.view.rooms.iter().any(|r| r.status.as_ref().is_some_and(|s| s.state != State::Off))); } }
     fn command(&mut self, line: &str) -> String {
         let _rt = self.rt.clone(); let _rt = _rt.enter();
         if line == "state" { return serde_json::to_string(&view(&self.app)).unwrap(); }
@@ -503,6 +551,7 @@ impl ui::Page for Rooms {
             if self.view.rooms.is_empty() { ui::card(ui, "No rooms yet", |ui| { ui.label("Invite someone who wants to lend you part of their PC."); }); }
             let rooms = std::mem::take(&mut self.view.rooms);
             for r in &rooms { self.room(ui, r); }
+            if ui.small_button("Show the log file").clicked() { host::show_file(&self.app.dir.join("log.txt")); }
             self.view.rooms = rooms;
         }); });
         let mut shut = vec![];

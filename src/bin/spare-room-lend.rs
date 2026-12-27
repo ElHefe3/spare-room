@@ -2,13 +2,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use spare_room::{grant::*, host, link::{self, Ask, Boot, Invite, Live, Meter, Tell, kind}, machine::Machine, scene, ui};
+use spare_room::{grant::*, host, link::{self, Ask, Boot, Invite, Live, Meter, Tell, kind}, log, machine::Machine, note, scene, ui};
 use std::{collections::VecDeque, path::PathBuf, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering::Relaxed}}, time::{Duration, Instant}};
 use tokio::sync::Notify;
 
 #[derive(Serialize, Deserialize, Default, Clone)]
 #[serde(default)]
-struct Saved { name: String, rules: Rules, peer: Option<Peer>, internet: bool, totals: Totals }
+struct Saved { name: String, rules: Rules, peer: Option<Peer>, internet: bool, totals: Totals, /** the borrower may read this program's log */ share_log: bool }
 #[derive(Serialize, Deserialize, Clone)]
 struct Peer { invite: Invite, name: String, confirmed: bool, check: String }
 impl Peer { fn same(&self, p: &Self) -> bool { self.invite.to.id == p.invite.to.id && self.invite.secret == p.invite.secret } }
@@ -54,7 +54,7 @@ impl App {
     }
     /// Changes who this PC is lent to. Nothing of the one before stays: no machine, copy or connection.
     fn pair(&self, peer: Option<Peer>) {
-        { let mut s = self.saved.lock().unwrap(); s.peer = peer; *self.live.lock().unwrap() = Live::default(); }
+        { let mut s = self.saved.lock().unwrap(); s.peer = peer; s.share_log = false; log::fresh(); *self.live.lock().unwrap() = Live::default(); }
         *self.needed.lock().unwrap() = None;
         self.stop(true, "The lender ended the pairing");
         self.run.lock().unwrap().last_error.clear();
@@ -96,6 +96,7 @@ impl App {
 /// Once a second: measure, charge, and apply the lender's rules.
 async fn keeper(app: A) {
     let (mut cpu, mut last, mut t, mut saved) = (host::Cpu::default(), (0u64, 0u64, 0u64), Instant::now(), Instant::now());
+    let (mut told, mut before): (Instant, Option<(State, String)>) = (Instant::now(), None);
     let (mut gpu, mut duty, mut last_in_line): (Option<(u32, host::Gpu)>, f64, bool) = (None, 1.0, false);
     loop {
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -121,7 +122,7 @@ async fn keeper(app: A) {
                 now.unsent_mb = m.disks.iter().map(|d| (d.waiting.load(Relaxed) >> 20) as u32).sum();
                 if m.gpu {
                     if gpu.as_ref().is_none_or(|g| g.0 != m.pid()) { gpu = host::Gpu::of(m.pid()).map(|g| (m.pid(), g)); (duty, last_in_line) = (1.0, false); }
-                    if !last_in_line { last_in_line = m.graphics_last(); if last_in_line { eprintln!("graphics: the owner's programs go first"); } }
+                    if !last_in_line { last_in_line = m.graphics_last(); if last_in_line { note!("graphics: the owner's programs go first"); } }
                     if let Some((_, g)) = &gpu { (now.gpu, now.gpu_mb) = g.read(); }
                 }
                 let net = (up - last.1) + (down - last.2);
@@ -144,8 +145,11 @@ async fn keeper(app: A) {
                 if linked { run.lost = None; } else if run.lost.is_none() { run.lost = Some(Instant::now()); }
                 let lost = run.lost.map_or(0, |l| l.elapsed().as_secs());
                 if let Some(code) = m.exited() {
+                    let reason = m.reason();
+                    note!("machine: the engine has ended, code {code}, reason {}, after {} s; its last lines: {}", if reason.is_empty() { "none given" } else { &reason }, run.since.map_or(0, |t| t.elapsed().as_secs()), m.log().lines().filter(|l| !l.contains("warning")).rev().take(3).collect::<Vec<_>>().join(" / "));
                     if m.restart.load(Relaxed) && run.asked && no.is_none() { over = Some((m.clone(), run.peer.clone().map(|p| (run.boot.clone(), p, run.live.clone())))); }
                     else if run.state != State::Stopping && code != 0 { run.last_error = format!("The machine stopped by itself: {}", m.log().lines().filter(|l| !l.contains("warning")).last().unwrap_or("no reason given")); }
+                    else if run.state != State::Stopping { run.last_error = if reason == "guest-shutdown" { "The system inside switched the machine off" } else { "The machine ended by itself, without a reason" }.into(); }
                     if over.is_none() { over = Some((m.clone(), None)); }
                     (run.machine, run.state, run.why, run.since, run.deadline) = (None, State::Stopping, "Sending the last changes".into(), None, None);
                     last.0 = 0;
@@ -188,6 +192,13 @@ async fn keeper(app: A) {
             host::fine_timers(run.machine.is_some());
             (last.1, last.2) = (up, down);
             run.now = now;
+            let is = (run.state, run.why.clone());
+            if before.as_ref() != Some(&is) { note!("the machine is {:?}{}{}", is.0, if is.1.is_empty() { "" } else { ": " }, is.1); if !run.last_error.is_empty() && is.0 == State::Off { note!("last message: {}", run.last_error); } before = Some(is); }
+            if told.elapsed() > Duration::from_secs(10) && (run.machine.is_some() || told.elapsed() > Duration::from_secs(300)) {
+                told = Instant::now();
+                let (n, ms) = run.machine.iter().flat_map(|m| &m.disks).fold((0, 0), |a, d| (a.0 + d.waited.0.load(Relaxed), a.1 + d.waited.1.load(Relaxed)));
+                note!("{:?}: processor {:.0}%, memory {} MB, up {:.1} down {:.1} Mbps, copy {} MB, unsent {} MB, waited for {n} blocks ({} s) | PC {all:.0}% busy, {} MB free | {}", run.state, now.cpu, now.ram_mb, now.up_mbps, now.down_mbps, now.storage_mb, now.unsent_mb, ms / 1000, host::free_ram_mb(), app.link.lock().unwrap());
+            }
             run.history.push_back([all, now.cpu, now.up_mbps, now.down_mbps]);
             if run.history.len() > 120 { run.history.pop_front(); }
         }
@@ -287,13 +298,14 @@ async fn linker(app: A, key: iroh::SecretKey) {
             *app.link.lock().unwrap() = "Connected".into();
             misses = 0;
             live.set(Some(c.clone()));
-            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            let (mut way, mut tick) = (None, tokio::time::interval(Duration::from_secs(1)));
             let (atx, mut arx) = tokio::sync::mpsc::channel(8);
             tokio::spawn(async move { while let Ok(a) = link::recv::<Ask>(&mut r).await { if atx.send(a).await.is_err() { break; } } });
             loop { tokio::select! {
                 _ = tick.tick() => {
                     say(&mut s, &Tell::Status(app.shared())).await?;
-                    if let Some((direct, ms, relay)) = link::path(&c) { *app.link.lock().unwrap() = if direct { format!("Connected directly, {ms} ms") } else { format!("Connected through the relay {relay}, {ms} ms") }; }
+                    if let Some((direct, ms, relay)) = link::path(&c) { let w = Some((direct, relay.clone())); if way != w { note!("connected {}, {ms} ms", if direct { "directly".into() } else { format!("through the relay {relay}") }); way = w; } *app.link.lock().unwrap() = if direct { format!("Connected directly, {ms} ms") } else { format!("Connected through the relay {relay}, {ms} ms") }; }
+                    if app.saved.lock().unwrap().share_log { let lines = log::take(); if !lines.is_empty() { say(&mut s, &Tell::Log { lines }).await?; } }
                     let m = app.run.lock().unwrap().machine.clone();
                     let late = app.needed.lock().unwrap().take();
                     if let Some(blocks) = late.or_else(|| m.and_then(|m| m.disks[0].needed(false))) { say(&mut s, &Tell::Needed { blocks }).await?; }
@@ -304,12 +316,13 @@ async fn linker(app: A, key: iroh::SecretKey) {
                     Ask::Start(boot) => {
                         let (a, session, p, l) = (app.clone(), boot.session.clone(), peer.clone(), live.clone());
                         let why = tokio::task::spawn_blocking(move || a.start(boot, p, l, false)).await?.err().map(|e| format!("{e:#}"));
+                        note!("the borrower asked for a start: {}", why.as_deref().unwrap_or("started"));
                         if let Some(w) = &why { app.run.lock().unwrap().last_error = w.clone(); }
                         say(&mut s, &Tell::Status(app.shared())).await?;
                         say(&mut s, &Tell::Started { session, why }).await?;
                     }
-                    Ask::Stop { now } => app.stop(now, "Stopped by the borrower"),
-                    Ask::Hold { on } => app.hold(on),
+                    Ask::Stop { now } => { note!("the borrower asked to {}", if now { "switch it off" } else { "shut it down" }); app.stop(now, "Stopped by the borrower"); }
+                    Ask::Hold { on } => { note!("the borrower asked to {}", if on { "pause" } else { "continue" }); app.hold(on); }
                     _ => {}
                 },
                 s = c.accept_bi() => {
@@ -330,6 +343,7 @@ async fn linker(app: A, key: iroh::SecretKey) {
         live.set(None);
         if new { misses = 0; continue; }
         let hint = if !internet && peer.invite.to.relay_urls().next().is_some() { ". This invite was made for the internet: switch on \"Connect over the internet\" below" } else { "" };
+        if let Err(e) = &r { note!("not connected: {e:#}"); }
         if let Err(e) = r { *app.link.lock().unwrap() = format!("Not connected: {e:#}{hint}"); }
         // try again at once after a good connection, and then ever less often
         let wait = if begun.elapsed() > Duration::from_secs(30) && misses == 0 { 0 } else { [1, 2, 5][misses.min(2)] };
@@ -340,7 +354,7 @@ async fn linker(app: A, key: iroh::SecretKey) {
 
 #[derive(Deserialize)]
 #[serde(tag = "do", rename_all = "lowercase")]
-enum Do { Rules { rules: Rules }, Pair { code: String }, Forget, Stop { now: bool }, Settings { name: String, internet: bool }, Credits { left: f64 } }
+enum Do { Rules { rules: Rules }, Pair { code: String }, Forget, Stop { now: bool }, Settings { name: String, internet: bool }, Credits { left: f64 }, ShareLog { on: bool } }
 fn act(app: &A, d: Do) -> Result<()> {
     match d {
         Do::Rules { mut rules } => {
@@ -363,6 +377,8 @@ fn act(app: &A, d: Do) -> Result<()> {
             app.relink.notify_one();
         }
         Do::Forget => { app.pair(None); app.relink.notify_one(); }
+        // only from now on: what was noted before was not meant for anyone else
+        Do::ShareLog { on } => { app.saved.lock().unwrap().share_log = on; log::fresh(); note!("the log is {} to the borrower", if on { "shown" } else { "no longer shown" }); }
         Do::Stop { now } => app.stop(now, "Stopped by the lender"),
         Do::Settings { name, internet } => { { let mut s = app.saved.lock().unwrap(); s.name = name.chars().take(60).collect(); s.internet = internet; } app.relink.notify_one(); }
     }
@@ -377,6 +393,8 @@ fn start() -> Result<()> {
     // held until the very end: a second program must not start on the same files while this one still sends changes
     let Some(only) = host::Only::one(&dir).map(std::rc::Rc::new) else { return Ok(()) };
     let file = dir.join("settings.json");
+    log::open(&dir);
+    note!("started, version {}", env!("CARGO_PKG_VERSION"));
     let mut saved: Saved = match std::fs::read(&file) { Ok(b) => serde_json::from_slice(&b).context("settings.json is damaged")?, Err(_) => Saved { name: "A spare room".into(), ..Default::default() } };
     saved.rules.fit(host::pc());
     let key = link::key(&dir.join("key"))?;
@@ -484,11 +502,19 @@ impl Dashboard {
             }
             if !self.error.is_empty() { ui.colored_label(ui.visuals().error_fg_color, &self.error); }
             ui.separator();
-            let (name, was) = { let s = self.app.saved.lock().unwrap(); (s.name.clone(), s.internet) };
+            let (name, was, paired) = { let s = self.app.saved.lock().unwrap(); (s.name.clone(), s.internet, s.peer.is_some()) };
             let mut net = was;
             ui.horizontal(|ui| { ui.add(ui::Switch(&mut net, "Connect over the internet")); ui.label("Connect over the internet"); });
             ui::dim(ui, "Uses iroh's public relay servers to find each other. They cannot read the traffic. Off: only the same network or a VPN.");
             if net != was { let _ = act(&self.app, Do::Settings { name, internet: net }); }
+            if paired {
+                let was = self.app.saved.lock().unwrap().share_log;
+                let mut on = was;
+                ui.horizontal(|ui| { ui.add(ui::Switch(&mut on, "Show my log to the borrower")); ui.label("Show my log to the borrower"); });
+                ui::dim(ui, "To find problems together. From now on they can read what this program notes: the connection, the machine, errors, and how busy this PC is and how much memory is free.");
+                if on != was { let _ = act(&self.app, Do::ShareLog { on }); }
+            }
+            if ui.small_button("Show the log file").clicked() { spare_room::host::show_file(&self.app.dir.join("log.txt")); }
         });
     }
     fn right(&mut self, ui: &mut egui::Ui, r: &mut Rules, s: &Shared, on: bool) {

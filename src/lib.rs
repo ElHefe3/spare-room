@@ -8,6 +8,7 @@ pub mod grant;
 #[cfg(windows)]
 pub mod host;
 pub mod link;
+pub mod log;
 #[cfg(windows)]
 pub mod machine;
 #[cfg(windows)]
