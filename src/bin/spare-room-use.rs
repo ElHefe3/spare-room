@@ -1,0 +1,444 @@
+//! The borrower's program: holds the machine's disk, gives it internet, and opens it.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+use anyhow::{Context, Result, bail, ensure};
+use iroh::endpoint::Connection;
+use serde::{Deserialize, Serialize};
+use spare_room::{disk::{self, Home, Ranges, random}, gateway::{self, Inward, read_frame}, grant::{Shared, State}, host, screen::Screen, ui, link::{self, Ask, Boot, Invite, Live, Tell, kind}};
+use std::{collections::{BTreeMap, HashMap}, path::{Path, PathBuf}, process::Command, sync::{Arc, Mutex}, time::{Duration, Instant}};
+use tokio::sync::mpsc;
+
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct Saved { name: String, internet: bool, rooms: BTreeMap<String, Room> }
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(default)]
+struct Room { name: String, ssh_port: u16, disk: Option<String>, iso: Option<String>, user: Option<String>, check: String,
+    /// opens the copy that a lender may keep; and the last run that used the disk
+    copy_key: String, session: String }
+
+#[derive(Default)]
+struct Now { session: String, live: Live, status: Option<Shared>, ask: Option<mpsc::Sender<Ask>>, homes: Option<Arc<Vec<Home>>>, inward: Option<mpsc::Sender<Inward>>, busy: String }
+struct App { saved: Mutex<Saved>, now: Mutex<HashMap<String, Now>>, invites: Mutex<Vec<(String, Instant)>>, ep: Mutex<Option<iroh::Endpoint>>, renet: tokio::sync::Notify, net: Mutex<String>, dir: PathBuf, me: [u8; 32] }
+type A = Arc<App>;
+
+impl App {
+    fn save(&self) { host::save(&self.dir.join("settings.json"), &*self.saved.lock().unwrap()); }
+    /// Opens the machine's disk, and the installer disc if there is one.
+    fn homes(&self, id: &str, session: &str) -> Result<Vec<Home>> {
+        let (r, session) = (self.room(id)?, link::unhex(session)?);
+        let mut h = vec![Home::open(Path::new(&r.disk.context("Give the machine a disk first")?), false, session)?];
+        if let Some(i) = &r.iso { h.push(Home::open(Path::new(i), true, session)?); }
+        Ok(h)
+    }
+    /// Before a run's first request is answered, it is noted that the disk now belongs to this run: a
+    /// copy kept from an earlier one is out of date from here on, whatever happens next.
+    fn touched(&self, id: &str, session: &str) {
+        let mut s = self.saved.lock().unwrap();
+        if let Some(r) = s.rooms.get_mut(id) && r.session != session { r.session = session.into(); drop(s); self.save(); }
+    }
+    fn ahead_file(&self, id: &str) -> PathBuf { self.dir.join(format!("{}.ahead", &id[..12])) }
+    /// A new disk: nothing about an older one may be used with it.
+    fn new_disk(&self, id: &str, path: PathBuf, iso: Option<String>, user: Option<String>) {
+        let _ = std::fs::remove_file(self.ahead_file(id));
+        if let Some(r) = self.saved.lock().unwrap().rooms.get_mut(id) { (r.disk, r.iso, r.user, r.copy_key, r.session) = (Some(path.to_string_lossy().into()), iso, user, link::hex(&random::<32>()), String::new()); }
+        self.save();
+    }
+    fn room(&self, id: &str) -> Result<Room> { self.saved.lock().unwrap().rooms.get(id).cloned().context("no such room") }
+    fn ssh_key(&self) -> Result<String> {
+        let k = self.dir.join("ssh_key");
+        if !k.exists() {
+            let o = quiet("ssh-keygen").args(["-q", "-t", "ed25519", "-N", "", "-C", "spare-room", "-f"]).arg(&k).output().context("ssh-keygen")?;
+            ensure!(o.status.success(), "ssh-keygen: {}", String::from_utf8_lossy(&o.stderr));
+        }
+        Ok(std::fs::read_to_string(k.with_extension("pub"))?.trim().into())
+    }
+}
+fn quiet(p: &str) -> Command { use std::os::windows::process::CommandExt; let mut c = Command::new(p); c.creation_flags(0x0800_0000); c }
+
+async fn guest(app: A, c: Connection) -> Result<()> {
+    let id = c.remote_id();
+    let (mut s, mut r) = tokio::time::timeout(Duration::from_secs(10), c.accept_bi()).await??;
+    let mut k = [0];
+    r.read_exact(&mut k).await?;
+    ensure!(k[0] == kind::CONTROL, "unexpected stream");
+    let Tell::Hello { secret, name } = link::recv(&mut r).await? else { bail!("unexpected message") };
+    let key = id.to_string();
+    let known = app.saved.lock().unwrap().rooms.contains_key(&key);
+    if !known {
+        let ok = { let mut i = app.invites.lock().unwrap(); i.retain(|(_, t)| t.elapsed() < Duration::from_secs(900)); secret.as_ref().and_then(|s| i.iter().position(|(x, _)| x == s)).map(|n| i.remove(n)).is_some() };
+        if !ok { link::send(&mut s, &Ask::No { why: "this invite was used already or is older than 15 minutes".into() }).await?; let _ = s.finish(); tokio::time::sleep(Duration::from_secs(1)).await; bail!("unknown PC refused"); }
+        let mut sv = app.saved.lock().unwrap();
+        let port = (2201..).find(|p| sv.rooms.values().all(|r| r.ssh_port != *p)).unwrap();
+        sv.rooms.insert(key.clone(), Room { name: name.chars().take(60).collect(), ssh_port: port, check: link::check_number(&app.me, id.as_bytes(), &secret.unwrap_or_default()), ..Default::default() });
+        drop(sv);
+        app.save();
+        tokio::spawn(ssh_door(app.clone(), key.clone()));
+    }
+    let me = app.saved.lock().unwrap().name.clone();
+    link::send(&mut s, &Ask::Welcome { name: me }).await?;
+    let (tx, mut rx) = mpsc::channel(8);
+    { let mut n = app.now.lock().unwrap(); let n = n.entry(key.clone()).or_default(); n.live.set(Some(c.clone())); n.ask = Some(tx); }
+    let a = app.clone(); let k2 = key.clone(); let c2 = c.clone();
+    let streams = tokio::spawn(async move {
+        while let Ok((s, mut r)) = c2.accept_bi().await {
+            let (app, key) = (a.clone(), k2.clone());
+            tokio::spawn(async move {
+                let mut k = [0];
+                r.read_exact(&mut k).await?;
+                match k[0] {
+                    kind::DISK => { let (h, session) = app.now.lock().unwrap().get(&key).and_then(|n| Some((n.homes.clone()?, n.session.clone()))).context("no disk is in use")?; app.touched(&key, &session); disk::serve(h, s, r).await }
+                    kind::NET => cable(app, key, s, r).await,
+                    _ => Ok(()),
+                }.inspect_err(|e| eprintln!("{e:#}"))
+            });
+        }
+    });
+    let a = app.clone(); let k2 = key.clone();
+    let mut reader = tokio::spawn(async move { while let Ok(t) = link::recv::<Tell>(&mut r).await {
+        let st = match t { Tell::Status(st) => st, Tell::Needed { blocks } => { host::save(&a.ahead_file(&k2), &blocks); continue } _ => continue }; 
+        // this program was restarted while the machine kept running: give it its disk back
+        let lost = st.state != State::Off && a.now.lock().unwrap().get(&k2).is_some_and(|n| n.homes.is_none());
+        let session = a.room(&k2).map(|r| r.session).unwrap_or_default();
+        let homes = if lost { a.homes(&k2, &session).inspect_err(|e| eprintln!("{e:#}")).ok() } else { None };
+        let mut n = a.now.lock().unwrap(); let n = n.entry(k2.clone()).or_default(); n.status = Some(st);
+        if let Some(h) = homes { (n.homes, n.session) = (Some(Arc::new(h)), session); }
+    } });
+    loop { tokio::select! {
+        _ = &mut reader => break,
+        a = rx.recv() => { let Some(a) = a else { break }; if link::send(&mut s, &a).await.is_err() { break; } }
+    } }
+    streams.abort();
+    let mut n = app.now.lock().unwrap();
+    // a newer connection from the same PC may have taken over already
+    if let Some(n) = n.get_mut(&key) && n.live.now().is_some_and(|x| x.stable_id() == c.stable_id()) { n.live.set(None); (n.status, n.ask) = (None, None); }
+    Ok(())
+}
+
+/// The machine's network cable ends here.
+async fn cable(app: A, key: String, mut s: iroh::endpoint::SendStream, mut r: iroh::endpoint::RecvStream) -> Result<()> {
+    let (itx, irx) = mpsc::channel(16);
+    let (ftx, frx) = mpsc::channel(256);
+    let (btx, mut brx) = mpsc::channel::<Vec<u8>>(256);
+    let room = app.room(&key)?;
+    let mut pages = HashMap::new();
+    if let Some(u) = &room.user {
+        let host: String = room.name.chars().filter_map(|c| if c.is_ascii_alphanumeric() { Some(c.to_ascii_lowercase()) } else if c == ' ' || c == '-' { Some('-') } else { None }).take(30).collect();
+        pages.insert("/user-data".into(), format!("#cloud-config\nusers:\n  - name: {u}\n    groups: [wheel]\n    shell: /bin/bash\n    sudo: ['ALL=(ALL) NOPASSWD:ALL']\n    lock_passwd: true\n    ssh_authorized_keys: ['{}']\nssh_pwauth: false\nbootcmd:\n  - [systemctl, mask, --now, systemd-time-wait-sync.service]\n", app.ssh_key()?));
+        pages.insert("/meta-data".into(), format!("instance-id: spare-room-{}\nlocal-hostname: {}\n", &key[..8], if host.is_empty() { "spare-room" } else { &host }));
+        pages.insert("/vendor-data".into(), String::new());
+    }
+    app.now.lock().unwrap().entry(key.clone()).or_default().inward = Some(itx);
+    let mut gate = tokio::spawn(gateway::run(frx, btx, irx, Arc::new(pages)));
+    let up = async { while let Ok(f) = read_frame(&mut r).await { if ftx.send(f).await.is_err() { break; } } };
+    let down = async { while let Some(f) = brx.recv().await { if s.write_all(&[&(f.len() as u32).to_be_bytes()[..], &f].concat()).await.is_err() { break; } } };
+    tokio::select! { _ = up => {}, _ = down => {}, _ = &mut gate => {} }
+    gate.abort();
+    Ok(())
+}
+
+/// 127.0.0.1:port on this PC leads to the machine's SSH.
+async fn ssh_door(app: A, key: String) {
+    let Ok(room) = app.room(&key) else { return };
+    let l = match tokio::net::TcpListener::bind(("127.0.0.1", room.ssh_port)).await { Ok(l) => l, Err(e) => { eprintln!("ssh port {}: {e}", room.ssh_port); return } };
+    while let Ok((stream, _)) = l.accept().await {
+        let i = app.now.lock().unwrap().get(&key).and_then(|n| n.inward.clone());
+        if let Some(i) = i { let _ = i.send(Inward { port: 22, stream }).await; }
+    }
+}
+
+#[derive(Serialize)]
+struct RoomView { id: String, room: Room, online: bool, status: Option<Shared>, busy: String, disk_gb: f64, used_gb: f64, path: String }
+#[derive(Serialize, Default)]
+struct View { name: String, internet: bool, net: String, rooms: Vec<RoomView> }
+fn view(app: &A) -> View {
+    let s = app.saved.lock().unwrap();
+    let n = app.now.lock().unwrap();
+    View { name: s.name.clone(), internet: s.internet, net: app.net.lock().unwrap().clone(), rooms: s.rooms.iter().map(|(id, r)| {
+        let x = n.get(id);
+        let (disk_gb, used_gb) = r.disk.as_ref().map_or((0.0, 0.0), |d| (std::fs::metadata(d).map_or(0, |m| m.len()) as f64 / (1u64 << 30) as f64, on_disk(Path::new(d)) as f64 / (1u64 << 30) as f64));
+        let conn = x.and_then(|x| x.live.now());
+        let path = conn.map_or("", |c| if c.paths().iter().any(|p| p.is_selected() && p.is_ip()) { "direct" } else { "relayed" });
+        RoomView { id: id.clone(), room: r.clone(), online: x.is_some_and(|x| x.live.now().is_some()), status: x.and_then(|x| x.status.clone()), busy: x.map(|x| x.busy.clone()).unwrap_or_default(), disk_gb, used_gb, path: path.into() }
+    }).collect() }
+}
+/// Space a sparse file really takes.
+fn on_disk(p: &Path) -> u64 {
+    use std::os::windows::ffi::OsStrExt;
+    let w: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
+    let mut hi = 0;
+    let lo = unsafe { windows_sys::Win32::Storage::FileSystem::GetCompressedFileSizeW(w.as_ptr(), &mut hi) };
+    if lo == u32::MAX && hi == 0 { 0 } else { (hi as u64) << 32 | lo as u64 }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "do", rename_all = "lowercase")]
+enum Do {
+    Invite, Settings { name: String, internet: bool }, Forget { id: String },
+    Arch { id: String, gb: u64 }, Empty { id: String, gb: u64, iso: String }, Iso { id: String, iso: String },
+    Start { id: String }, Stop { id: String, now: bool }, Terminal { id: String },
+}
+fn act(app: &A, d: Do) -> Result<String> {
+    let ask = |id: &str, a: Ask| -> Result<()> { app.now.lock().unwrap().get(id).and_then(|n| n.ask.clone()).context("That PC is not connected right now")?.try_send(a).context("busy") };
+    let running = |id: &str| app.now.lock().unwrap().get(id).and_then(|n| n.status.clone()).is_some_and(|s| s.state != State::Off);
+    let iso = |s: String| -> Result<Option<String>> { let s = s.trim().trim_matches('"').to_string(); if s.is_empty() { return Ok(None); } ensure!(Path::new(&s).is_file(), "There is no file at {s}"); Ok(Some(s)) };
+    match d {
+        Do::Invite => {
+            let mut b = [0; 16];
+            getrandom::fill(&mut b).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let secret = data_encoding::HEXLOWER.encode(&b);
+            app.invites.lock().unwrap().push((secret.clone(), Instant::now()));
+            let ep = app.ep.lock().unwrap().clone().context("The network is still starting. Try again in a moment")?;
+            let to = ep.addr();
+            ensure!(!app.saved.lock().unwrap().internet || to.relay_urls().next().is_some(), "No relay server has answered yet, so an invite would not work over the internet. Try again in a moment");
+            let from = app.saved.lock().unwrap().name.clone();
+            return Ok(Invite { to, secret, from }.code());
+        }
+        Do::Settings { name, internet } => { let changed; { let mut s = app.saved.lock().unwrap(); s.name = name.chars().take(60).collect(); changed = s.internet != internet; s.internet = internet; } app.save(); if changed { app.renet.notify_one(); } }
+        Do::Forget { id } => { let _ = ask(&id, Ask::Stop { now: true }); app.saved.lock().unwrap().rooms.remove(&id); if let Some(n) = app.now.lock().unwrap().remove(&id) && let Some(c) = n.live.now() { c.close(1u32.into(), b"forgotten"); } app.save(); }
+        Do::Arch { id, gb } => { ensure!((4..=2000).contains(&gb), "Choose between 4 and 2000 GB"); ensure!(app.room(&id)?.disk.is_none(), "This room already has a disk"); tokio::spawn(arch(app.clone(), id, gb)); }
+        Do::Empty { id, gb, iso: i } => {
+            ensure!((1..=2000).contains(&gb), "Choose between 1 and 2000 GB");
+            ensure!(app.room(&id)?.disk.is_none(), "This room already has a disk");
+            let i = iso(i)?.context("Choose the installer's .iso file")?;
+            let p = app.dir.join(format!("{}.img", &id[..12]));
+            Home::create(&p, gb << 30)?;
+            app.new_disk(&id, p, Some(i), None);
+        }
+        Do::Iso { id, iso: i } => { let i = iso(i)?; if let Some(r) = app.saved.lock().unwrap().rooms.get_mut(&id) { r.iso = i; } app.save(); }
+        Do::Start { id } => {
+            ensure!(!running(&id), "It is already on");
+            // a room from an older version has no key yet
+            if let Some(r) = app.saved.lock().unwrap().rooms.get_mut(&id).filter(|r| r.copy_key.is_empty()) { r.copy_key = link::hex(&random::<32>()); }
+            app.save();
+            let r = app.room(&id)?;
+            let session = link::hex(&random::<16>());
+            let h = app.homes(&id, &session)?;
+            let disks = h.iter().map(|h| h.info.clone()).collect();
+            let ahead: Ranges = std::fs::read(app.ahead_file(&id)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+            if let Some(n) = app.now.lock().unwrap().get_mut(&id) { (n.homes, n.session) = (Some(Arc::new(h)), session.clone()); }
+            ask(&id, Ask::Start(Boot { disks, session, previous: (!r.session.is_empty()).then_some(r.session), key: r.copy_key, ahead }))?;
+        }
+        Do::Stop { id, now } => ask(&id, Ask::Stop { now })?,
+        Do::Terminal { id } => {
+            let r = app.room(&id)?;
+            let user = r.user.context("This machine was installed from an .iso: use its screen, or connect with your own user name")?;
+            let known = app.dir.join("known_hosts");
+            Command::new("cmd").args(["/c", "start", "Spare Room", "ssh"]).args(ssh_args(&app.dir, &known, r.ssh_port, &id)).arg(format!("{user}@127.0.0.1")).spawn()?;
+        }
+    }
+    Ok(String::new())
+}
+fn ssh_args(dir: &Path, known: &Path, port: u16, id: &str) -> Vec<String> {
+    vec!["-p".into(), port.to_string(), "-i".into(), dir.join("ssh_key").to_string_lossy().into(), "-o".into(), "IdentitiesOnly=yes".into(), "-o".into(), "StrictHostKeyChecking=accept-new".into(),
+        "-o".into(), format!("HostKeyAlias=spare-room-{}", &id[..12]), "-o".into(), format!("UserKnownHostsFile=\"{}\"", known.display())]
+}
+
+/// Prepares a ready-to-use Arch Linux disk from the official cloud image.
+async fn arch(app: A, id: String, gb: u64) {
+    let say = |s: &str| app.now.lock().unwrap().entry(id.clone()).or_default().busy = s.into();
+    let work = || -> Result<PathBuf> {
+        const URL: &str = "https://geo.mirror.pkgbuild.com/images/latest/Arch-Linux-x86_64-cloudimg.qcow2";
+        let q = app.dir.join("arch.qcow2");
+        let sum = |p: &Path| -> Result<String> { use sha2::{Digest, Sha256}; use std::io::Read; let (mut h, mut f, mut b) = (Sha256::new(), std::fs::File::open(p)?, vec![0; 1 << 20]); loop { let n = f.read(&mut b)?; if n == 0 { break; } h.update(&b[..n]); } Ok(data_encoding::HEXLOWER.encode(&h.finalize())) };
+        if !q.exists() {
+            say("Downloading Arch Linux (about 550 MB)");
+            let part = q.with_extension("part");
+            let o = quiet("curl").args(["-sSfL", "-o"]).arg(&part).arg(URL).output()?;
+            ensure!(o.status.success(), "download: {}", String::from_utf8_lossy(&o.stderr));
+            say("Checking the download");
+            let o = quiet("curl").args(["-sSfL", &format!("{URL}.SHA256")]).output()?;
+            ensure!(String::from_utf8_lossy(&o.stdout).split_whitespace().next() == Some(sum(&part)?.as_str()), "the download does not match its checksum");
+            std::fs::rename(&part, &q)?;
+        }
+        say("Making the disk");
+        let img = host::engine_dir().join("tools").join("qemu-img.exe");
+        let p = app.dir.join(format!("{}.img", &id[..12]));
+        let o = quiet(&img.to_string_lossy()).args(["convert", "-O", "raw", "-S", "64k"]).arg(&q).arg(&p).output().context("qemu-img")?;
+        ensure!(o.status.success(), "making the disk: {}", String::from_utf8_lossy(&o.stderr));
+        let f = std::fs::File::options().write(true).open(&p)?;
+        disk::sparse(&f);
+        f.set_len(gb << 30)?;
+        Ok(p)
+    };
+    match tokio::task::block_in_place(work) {
+        Ok(p) => { app.new_disk(&id, p, None, Some("arch".into())); say(""); }
+        Err(e) => say(&format!("Did not work: {e:#}")),
+    }
+}
+
+/// Listens for lenders, and starts again whenever the internet setting changes.
+async fn network(app: A, key: iroh::SecretKey) {
+    loop {
+        let internet = app.saved.lock().unwrap().internet;
+        let say = |s: &str| *app.net.lock().unwrap() = s.into();
+        say(if internet { "Looking for a relay server" } else { "" });
+        let port = if cfg!(debug_assertions) { std::env::var("SPARE_ROOM_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(PORT) } else { PORT };
+        let ep = match link::endpoint(key.clone(), internet, port).await {
+            Ok(e) => e,
+            // the fixed port is only needed to be found again without the internet setting
+            Err(e) => match link::endpoint(key.clone(), internet, 0).await {
+                Ok(e2) => { eprintln!("port {port}: {e:#}; using another"); e2 }
+                Err(e) => { say(&format!("The network did not start: {e:#}")); tokio::time::sleep(Duration::from_secs(5)).await; continue }
+            },
+        };
+        *app.ep.lock().unwrap() = Some(ep.clone());
+        let online = async { if internet { ep.online().await; say("Ready for the internet"); } std::future::pending::<()>().await };
+        let accept = async { while let Some(i) = ep.accept().await {
+            let a = app.clone();
+            tokio::spawn(async move { match i.await { Ok(c) => if let Err(e) = guest(a, c).await { eprintln!("{e:#}"); }, Err(e) => eprintln!("connection: {e}") } });
+        } };
+        tokio::select! { _ = online => {}, _ = accept => {}, _ = app.renet.notified() => {} }
+        *app.ep.lock().unwrap() = None;
+        ep.close().await;
+    }
+}
+const PORT: u16 = 47800;
+
+fn main() { if let Err(e) = start() { host::complain(&e); std::process::exit(1); } }
+fn start() -> Result<()> {
+    let dir = host::data_dir("use")?;
+    let Some(only) = host::Only::one(&dir) else { return Ok(()) };
+    let saved: Saved = match std::fs::read(dir.join("settings.json")) { Ok(b) => serde_json::from_slice(&b).context("settings.json is damaged")?, Err(_) => Saved { name: "Me".into(), ..Default::default() } };
+    let key = link::key(&dir.join("key"))?;
+    let me = *key.public().as_bytes();
+    let app = Arc::new(App { saved: Mutex::new(saved), now: Default::default(), invites: Default::default(), ep: Default::default(), renet: Default::default(), net: Default::default(), dir, me });
+    let rt = tokio::runtime::Runtime::new()?;
+    {
+        let _rt = rt.enter();
+        let ids: Vec<String> = app.saved.lock().unwrap().rooms.keys().cloned().collect();
+        for id in ids { tokio::spawn(ssh_door(app.clone(), id)); }
+        tokio::spawn(network(app.clone(), key));
+    }
+    let (a, c, h) = (app.clone(), app.clone(), rt.handle().clone());
+    ui::live("My rooms", [820.0, 680.0], only, false,
+        move || if a.now.lock().unwrap().values().any(|n| n.status.as_ref().is_some_and(|s| s.state != State::Off)) { (State::Running, "Spare Room: a machine of yours is on") } else { (State::Off, "Spare Room: your rooms") },
+        || {},
+        move |_| Rooms { name: c.saved.lock().unwrap().name.clone(), app: c.clone(), rt: h.clone(), view: View::default(), seen: None, invite: String::new(), copied: false, error: String::new(), gb: 40, iso: String::new(), sure: None, screens: BTreeMap::new(), wanted: None })
+}
+
+struct Rooms { app: A, rt: tokio::runtime::Handle, view: View, seen: Option<Instant>, name: String, invite: String, copied: bool, error: String, gb: u64, iso: String, sure: Option<(String, bool)>, screens: BTreeMap<String, Screen>, wanted: Option<String> }
+impl Rooms {
+    fn act(&mut self, d: Do) -> Option<String> { let r = act(&self.app, d); self.seen = None; match r { Ok(s) => { self.error.clear(); Some(s) } Err(e) => { self.error = format!("{e:#}"); None } } }
+    fn screen(&mut self, id: &str, ctx: &egui::Context) {
+        let live = self.app.now.lock().unwrap().get(id).map(|n| n.live.clone());
+        if let Some(l) = live { self.screens.entry(id.into()).or_insert_with(|| Screen::open(&self.rt, l, ctx.clone())); }
+    }
+}
+impl ui::Page for Rooms {
+    fn tick(&mut self, _: &egui::Context) { if self.seen.is_none_or(|t| t.elapsed() > Duration::from_millis(900)) { self.view = view(&self.app); self.seen = Some(Instant::now()); } }
+    fn command(&mut self, line: &str) -> String {
+        let _rt = self.rt.clone(); let _rt = _rt.enter();
+        if line == "state" { return serde_json::to_string(&view(&self.app)).unwrap(); }
+        if let Some(id) = line.strip_prefix("screen ") { self.wanted = Some(id.into()); return "ok".into(); }
+        if let Some(p) = line.strip_prefix("picture ") { return self.screens.values().next().map_or("none".into(), |s| { s.save(p); format!("{:?}", s.size()) }); }
+        if let Some(t) = line.strip_prefix("type ") { if let Some(s) = self.screens.values().next() { s.type_text(t); } return "ok".into(); }
+        match serde_json::from_str(line).map_err(anyhow::Error::from).and_then(|d| act(&self.app, d)) { Ok(s) => format!("ok {s}"), Err(e) => format!("error {e:#}") }
+    }
+    fn ui(&mut self, ui: &mut egui::Ui) {
+        let _rt = self.rt.clone(); let _rt = _rt.enter();
+        if let Some(id) = self.wanted.take() { self.screen(&id, ui.ctx()); }
+        egui::Panel::top("top").show(ui, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let mut net = self.view.internet;
+                ui.add(ui::Switch(&mut net, "Over the internet"));
+                ui.label("Over the internet");
+                let l = ui.label("Your name").id;
+                let e = ui.add(egui::TextEdit::singleline(&mut self.name).desired_width(120.0)).labelled_by(l);
+                if net != self.view.internet || e.lost_focus() { self.view.internet = net; let name = self.name.clone(); self.act(Do::Settings { name, internet: net }); }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| if ui::main_button(ui, "Invite a lender").clicked() && let Some(c) = self.act(Do::Invite) { (self.invite, self.copied) = (c, false); });
+            });
+            if !self.view.net.is_empty() { ui::dim(ui, self.view.net.clone()); }
+            ui.add_space(4.0);
+        });
+        egui::CentralPanel::default().show(ui, |ui| { egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            if !self.error.is_empty() { ui.colored_label(ui.visuals().error_fg_color, &self.error); }
+            if !self.invite.is_empty() {
+                ui::card(ui, "Send this to the person lending their PC", |ui| {
+                    ui.label("They paste it into Spare Room on their PC. It works once, for 15 minutes. Send it only to them.");
+                    ui.add(egui::TextEdit::multiline(&mut self.invite.as_str()).desired_rows(3).desired_width(f32::INFINITY).font(egui::TextStyle::Monospace));
+                    ui.horizontal(|ui| { if ui.button(if self.copied { "Copied" } else { "Copy" }).clicked() { ui.ctx().copy_text(self.invite.clone()); self.copied = true; } if ui.button("Done").clicked() { self.invite.clear(); } });
+                });
+            }
+            if self.view.rooms.is_empty() { ui::card(ui, "No rooms yet", |ui| { ui.label("Invite someone who wants to lend you part of their PC."); }); }
+            let rooms = std::mem::take(&mut self.view.rooms);
+            for r in &rooms { self.room(ui, r); }
+            self.view.rooms = rooms;
+        }); });
+        let mut shut = vec![];
+        for (id, s) in &mut self.screens {
+            let title = self.view.rooms.iter().find(|r| r.id == *id).map_or("Machine".into(), |r| format!("{} - the machine's screen", r.room.name));
+            ui.ctx().show_viewport_immediate(egui::ViewportId::from_hash_of(("screen", id)), egui::ViewportBuilder::default().with_title(title).with_inner_size([1040.0, 830.0]), |ui, _| {
+                egui::Panel::top("bar").show(ui, |ui| ui.horizontal(|ui| { ui::dim(ui, "This is the machine itself. Click it to type."); ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| if ui.button("Ctrl+Alt+Del").clicked() { s.ctrl_alt_del(); }); }));
+                egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| s.ui(ui));
+                if ui.input(|i| i.viewport().close_requested()) { shut.push(id.clone()); }
+            });
+        }
+        for id in shut { self.screens.remove(&id); }
+    }
+}
+impl Rooms {
+    fn room(&mut self, ui: &mut egui::Ui, r: &RoomView) {
+        let id = r.id.clone();
+        let st = r.status.as_ref();
+        let on = st.is_some_and(|s| s.state != State::Off);
+        ui::card(ui, "", |ui| {
+            ui.horizontal(|ui| {
+                ui::dot(ui, st.map_or(State::Off, |s| s.state));
+                ui.heading(&r.room.name);
+                let word = if !r.online { "Not connected".into() } else { let s = match st.map(|s| s.state) { Some(State::Running) => "Running", Some(State::Paused) => "Paused", Some(State::Stopping) => "Shutting down", Some(State::Starting) => "Starting", _ => "Off" }; if r.path.is_empty() { s.into() } else { format!("{s}, {}", r.path) } };
+                ui.weak(word);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui::dim(ui, format!("Check number {}", r.room.check)));
+            });
+            if let Some(s) = st {
+                let n = &s.now;
+                let part = |v: String| if on { v } else { String::new() };
+                egui::Grid::new(("facts", &id)).num_columns(4).spacing([24.0, 6.0]).show(ui, |ui| {
+                    let mut f = |i: usize, a: &str, b: String| { ui.weak(a); ui.label(b); if i % 2 == 1 { ui.end_row(); } };
+                    f(0, "Processor", format!("{}{}%, {} cores", part(format!("{:.0}% of ", n.cpu)), s.cpu_percent, s.cores));
+                    f(1, "Memory", format!("{:.1} GB", s.ram_mb as f64 / 1024.0));
+                    f(2, "Their storage", format!("{}{} GB", part(format!("{:.1} of ", n.storage_mb as f64 / 1024.0)), s.storage_gb));
+                    f(3, "Network", if on { format!("{:.1} Mbps", n.up_mbps + n.down_mbps) } else if s.net_mbps > 0 { format!("up to {} Mbps", s.net_mbps) } else { "no limit".into() });
+                    f(4, "Graphics card", if s.gpu { format!("{}about {}%", part(format!("{:.0}% of ", n.gpu)), s.gpu_percent) } else { "not lent".into() });
+                    f(5, "Credits", s.credits.map_or("not counted".into(), |c| format!("{c:.1}{}", part(format!(", {:.1} an hour", s.per_hour)))));
+                    f(6, "Your disk", if r.disk_gb > 0.0 { format!("{:.1} of {:.0} GB", r.used_gb, r.disk_gb) } else { "none yet".into() });
+                    f(7, "SSH", format!("127.0.0.1, port {}", r.room.ssh_port));
+                });
+                if on && n.unsent_mb > 0 { ui::dim(ui, format!("{} MB is still on its way to your disk.", n.unsent_mb)); }
+                if !s.why.is_empty() { ui::warn(ui, &s.why); }
+            }
+            if !r.busy.is_empty() { ui::warn(ui, &r.busy); }
+            if r.room.disk.is_some() {
+                ui.horizontal_wrapped(|ui| {
+                    if on {
+                        if ui::main_button(ui, "Open the screen").clicked() { self.screen(&id, ui.ctx()); }
+                        if r.room.user.is_some() && ui.button("Open a terminal").clicked() { self.act(Do::Terminal { id: id.clone() }); }
+                        if ui.button("Shut down").clicked() { self.act(Do::Stop { id: id.clone(), now: false }); }
+                        if ui::danger(ui, true, "Switch off now").clicked() { self.sure = Some((id.clone(), false)); }
+                    } else {
+                        ui.add_enabled_ui(st.is_some_and(|s| s.can_start), |ui| if ui::main_button(ui, "Start the machine").clicked() { self.act(Do::Start { id: id.clone() }); });
+                    }
+                });
+                if let Some(i) = &r.room.iso { ui.horizontal(|ui| { ui::dim(ui, format!("Installer disc: {i}")); if !on && ui.small_button("Remove").clicked() { self.act(Do::Iso { id: id.clone(), iso: String::new() }); } }); }
+            } else if r.busy.is_empty() || r.busy.starts_with("Did") {
+                ui.label("What should it run? The disk is a file on this PC.");
+                ui.horizontal(|ui| {
+                    if ui::main_button(ui, "Arch Linux, ready to use").clicked() { let gb = self.gb; self.act(Do::Arch { id: id.clone(), gb }); }
+                    ui.label("Disk size");
+                    ui.add(egui::DragValue::new(&mut self.gb).range(4..=2000).suffix(" GB"));
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Choose an .iso").clicked() && let Some(p) = rfd::FileDialog::new().add_filter("Installer disc", &["iso"]).pick_file() { self.iso = p.to_string_lossy().into(); }
+                    if !self.iso.is_empty() { if ui.button("Install from it").clicked() { let (gb, iso) = (self.gb, self.iso.clone()); self.act(Do::Empty { id: id.clone(), gb, iso }); } ui.add(egui::Label::new(egui::RichText::new(&self.iso).small().weak()).truncate()); }
+                });
+            }
+            match self.sure.clone() {
+                Some((i, gone)) if i == id => {
+                    ui.label(if gone { "Remove this room? Its disk file stays on this PC." } else { "Switch it off, like pulling the plug?" });
+                    ui.horizontal(|ui| { if ui::danger(ui, true, if gone { "Remove" } else { "Switch off" }).clicked() { self.sure = None; self.act(if gone { Do::Forget { id: id.clone() } } else { Do::Stop { id: id.clone(), now: true } }); } if ui.button("Cancel").clicked() { self.sure = None; } });
+                }
+                _ => { ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| if ui.small_button("Remove this room").clicked() { self.sure = Some((id.clone(), true)); }); }
+            }
+        });
+    }
+}
